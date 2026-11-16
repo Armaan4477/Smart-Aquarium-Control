@@ -111,7 +111,24 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Initialize external links
     initializeLinks();
+
+    // Initialize collapsible sections
+    initCollapsibles();
 });
+
+// ── Collapsible Sections ───────────────────────────────────────────────────
+function initCollapsibles() {
+    document.querySelectorAll('.collapsible-header').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            // Ignore click if triggered by interactive controls inside the header
+            if (e.target.closest('a, button:not(.collapsible-header), input, .toggle-switch')) return;
+            const section = btn.closest('.collapsible-section');
+            if (!section) return;
+            const isOpen = section.classList.toggle('is-open');
+            btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        });
+    });
+}
 
 // ── Email UI helpers ───────────────────────────────────────────────────────
 
@@ -529,10 +546,12 @@ async function updateMaintenanceStatus() {
         if (!res.ok) return;
         const data = await res.json();
         
+        const maintHeaderBadge = document.getElementById('maint-header-badge');
         if (data.active && data.until) {
             els.startMaintBtn.style.display = 'none';
             els.stopMaintBtn.style.display = 'block';
             els.maintStatusText.style.display = 'block';
+            if (maintHeaderBadge) maintHeaderBadge.style.display = 'inline-block';
             
             // Format time
             const untilDate = new Date(data.until);
@@ -541,6 +560,7 @@ async function updateMaintenanceStatus() {
             els.startMaintBtn.style.display = 'block';
             els.stopMaintBtn.style.display = 'none';
             els.maintStatusText.style.display = 'none';
+            if (maintHeaderBadge) maintHeaderBadge.style.display = 'none';
         }
     } catch (e) {
         console.error("Could not fetch maintenance status:", e);
