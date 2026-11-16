@@ -4,9 +4,32 @@ This document outlines the major version rewrites, feature additions and histori
 
 ---
 
-## v20.x (Jul - Sep 2026)
+## v20.x (Jul - Nov 2026)
 
-### v20.5.2 (13 Sep 2026) *(Current)*
+### v20.6.0 (16 Nov 2026) *(Current)*
+- **ESP32 Core Stability & Zero-Heap Rewrite**:
+  - **Zero-Heap Telemetry & Broadcasts**: Replaced dynamic `String` allocations across all hot telemetry paths (`broadcastRelayStates`, `webSocketEvent`, `handleApiStatus`, `handleRelayStatus`) with fixed stack buffers and `snprintf`, preventing FreeRTOS heap fragmentation and out-of-memory crashes.
+  - **Thread-Safe FreeRTOS Concurrency**: Synchronized shared state across Core 0 and Core 1 using `stateMutex`. Decoupled WebSocket transmissions to execute strictly within Core 1 (`wsBroadcastPending`), eliminating multi-core race conditions and crashes in `WebSocketsServer`.
+  - **I2C Bus Synchronization & Dirty Frame Tracking**: Protected `Wire` operations across the SH1106 OLED and DS1307 RTC with `i2cMutex`. Display frames are only transmitted over I2C when values, blink states, or power settings change, cutting bus traffic by >95% and eliminating I2C bus deadlocks.
+  - **Non-Blocking State Machines**: Converted the 3-second blocking Relay 2 light color-cycling loop into a non-blocking `LightStrobe` state machine. Converted DS18B20 OneWire temperature conversion to a 2-phase non-blocking cycle (750 ms async wait), eliminating false -127°C reading dropouts and spurious alarms.
+  - **In-Memory Static Log Ring Buffer**: Replaced flash-thrashing `/logs.json` file deserialization with a thread-safe in-memory static ring buffer. Logs stream directly to HTTP clients with zero heap churn and flush to LittleFS periodically.
+  - **Absolute Physical Switch Priority**: Re-engineered `syncRelayHardware()` so physical toggle switches take immediate hardware control over relays, guaranteeing pump and light activation regardless of Feeding Mode or active schedules.
+  - **ArduinoJson 7**: Modernized JSON serialization and deserialization across all Web and API routes to ArduinoJson 7 `JsonDocument`.
+- **RPi Collector Email Notification Overhaul**:
+  - **In-Dashboard SMTP Configuration**: Converted hardcoded credentials into fully dynamic, user-managed settings directly in the WebUI (Sender Account, App Password, Recipient Email, SMTP Host & Port), persistently stored in the SQLite database (`collector_state` table).
+  - **Selectable Notification Modes**: Added distinct notification levels (`All Emails`, `Alerts Only`, `Custom`, `Disabled`):
+    - `All Emails`: Sends all emails (routine 90-minute status checks, hardware/sensor error alerts, and ESP32 offline/online alerts).
+    - `Alerts Only`: Critical alerts only (sensor failures, RTC faults, WiFi dropouts, and device offline/online alerts; suppresses routine 90-minute status checks).
+    - `Custom`: Individual category toggles that resolve automatically to the nearest named mode.
+    - `Disabled`: Disables all automated email notifications.
+  - **Changed Default Email Mode**: `DEFAULT_EMAIL_MODE` in `config.py` now defaults to `off` instead of `all`, preventing startup errors before SMTP credentials are configured.
+  - **Granular Category Toggles**: Added support for individual category preferences (`status_checks`, `errors`, `offline`) using toggle switches matching the dashboard UI style.
+  - **On-Demand Test Email with Timeout Guarding**: Added `POST /api/email_test` and an in-UI **Send Test Email** button with explicit socket connection timeouts (preventing Gunicorn worker crashes) and detailed diagnostics for Google App Password errors.
+  - **Offline Email Queuing with Auto-Retry**: Emails that cannot be delivered due to internet unavailability are queued in memory and automatically drained by a background retry thread (every 15 seconds) once connectivity is restored.
+  - **Clean & Robust UI**: Removed all emojis for a clean, professional aesthetic, eliminated pointer-events UI lockouts, and added a Show/Hide password toggle.
+  - **Config Housekeeping**: Renamed `config.py` SMTP keys to `DEFAULT_SMTP_HOST`, `DEFAULT_SMTP_PORT`, `DEFAULT_SMTP_SUBJECT` to reflect their first-boot-only role. Added `DB_PATH` and `REQUEST_TIMEOUT` constants.
+
+### v20.5.2 (13 Sep 2026)
 - **External RTC Integration**: Migrated primary timekeeping to a DS1307 external RTC module (via I2C) for persistent, accurate offline time tracking and automated drift correction via NTP.
 - **OTA Auto-Rollback**: Implemented an automated firmware rollback safety mechanism that reverts to the previous stable firmware if a boot loop crash is detected after an OTA update.
 - **Error Handling**: Added UI and Docker collector support for detecting and alerting on RTC hardware failures.
