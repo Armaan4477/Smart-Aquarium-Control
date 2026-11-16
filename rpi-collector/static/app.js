@@ -20,7 +20,17 @@ const els = {
     logSearch: document.getElementById('log-search'),
     errorBanner: document.getElementById('system-error-banner'),
     errorText: document.getElementById('system-error-text'),
-    emailToggle: document.getElementById('email-toggle'),
+    emailModeSelect: document.getElementById('email-mode-select'),
+    emailStatusBadge: document.getElementById('email-status-badge'),
+    emailCustomOption: document.getElementById('email-mode-custom-option'),
+    emailChkStatus: document.getElementById('email-chk-status'),
+    emailChkErrors: document.getElementById('email-chk-errors'),
+    emailChkOffline: document.getElementById('email-chk-offline'),
+    emailRecipientText: document.getElementById('email-recipient-text'),
+    testEmailBtn: document.getElementById('test-email-btn'),
+    testEmailText: document.getElementById('test-email-text'),
+    testEmailIcon: document.getElementById('test-email-icon'),
+    testEmailMsg: document.getElementById('test-email-msg'),
     maintHours: document.getElementById('maint-hours'),
     maintMinutes: document.getElementById('maint-minutes'),
     startMaintBtn: document.getElementById('start-maint-btn'),
@@ -41,9 +51,24 @@ document.addEventListener('DOMContentLoaded', () => {
     els.refreshBtn.addEventListener('click', forceFetchData);
     els.timeRange.addEventListener('change', fetchChartData);
     els.logSearch.addEventListener('input', renderLogs);
-    if (els.emailToggle) {
-        els.emailToggle.addEventListener('change', toggleEmailNotifications);
+    
+    // Email notification event listeners
+    if (els.emailModeSelect) {
+        els.emailModeSelect.addEventListener('change', onEmailModeChanged);
     }
+    if (els.emailChkStatus) {
+        els.emailChkStatus.addEventListener('change', onEmailCheckboxChanged);
+    }
+    if (els.emailChkErrors) {
+        els.emailChkErrors.addEventListener('change', onEmailCheckboxChanged);
+    }
+    if (els.emailChkOffline) {
+        els.emailChkOffline.addEventListener('change', onEmailCheckboxChanged);
+    }
+    if (els.testEmailBtn) {
+        els.testEmailBtn.addEventListener('click', onTestEmailClicked);
+    }
+
     if (els.startMaintBtn) {
         els.startMaintBtn.addEventListener('click', startMaintenance);
         els.stopMaintBtn.addEventListener('click', stopMaintenance);
@@ -60,33 +85,189 @@ document.addEventListener('DOMContentLoaded', () => {
     initializeLinks();
 });
 
+function updateEmailBadge(mode) {
+    if (!els.emailStatusBadge) return;
+    
+    const badges = {
+        'all': {
+            text: 'Active: All Emails',
+            bg: 'rgba(52, 211, 153, 0.15)',
+            color: 'var(--accent-green)',
+            border: '1px solid var(--accent-green)'
+        },
+        'alerts_only': {
+            text: 'Active: Alerts Only',
+            bg: 'rgba(251, 146, 60, 0.15)',
+            color: 'var(--accent-orange)',
+            border: '1px solid var(--accent-orange)'
+        },
+        'off': {
+            text: 'Disabled: No Emails',
+            bg: 'rgba(148, 163, 184, 0.15)',
+            color: 'var(--text-secondary)',
+            border: '1px solid rgba(255, 255, 255, 0.15)'
+        },
+        'custom': {
+            text: 'Active: Custom',
+            bg: 'rgba(56, 189, 248, 0.15)',
+            color: 'var(--accent-blue)',
+            border: '1px solid var(--accent-blue)'
+        }
+    };
+
+    const b = badges[mode] || badges['all'];
+    els.emailStatusBadge.textContent = b.text;
+    els.emailStatusBadge.style.background = b.bg;
+    els.emailStatusBadge.style.color = b.color;
+    els.emailStatusBadge.style.border = b.border;
+
+    // Dim checkboxes when mode is completely off
+    const container = document.getElementById('granular-email-options');
+    if (container) {
+        container.style.opacity = (mode === 'off') ? '0.45' : '1.0';
+        container.style.pointerEvents = (mode === 'off') ? 'none' : 'auto';
+    }
+}
+
 async function fetchEmailConfig() {
     try {
         const res = await fetch('/api/email_config');
         if (!res.ok) throw new Error('Failed to fetch email config');
         const data = await res.json();
-        if (els.emailToggle) {
-            els.emailToggle.checked = data.email_enabled;
+        
+        if (els.emailModeSelect) {
+            if (data.email_mode === 'custom' && els.emailCustomOption) {
+                els.emailCustomOption.style.display = 'block';
+            }
+            els.emailModeSelect.value = data.email_mode;
         }
+
+        if (els.emailChkStatus) els.emailChkStatus.checked = !!data.include_status_check;
+        if (els.emailChkErrors) els.emailChkErrors.checked = !!data.include_errors;
+        if (els.emailChkOffline) els.emailChkOffline.checked = !!data.include_offline;
+
+        if (els.emailRecipientText && data.recipient) {
+            els.emailRecipientText.textContent = data.recipient;
+        }
+
+        updateEmailBadge(data.email_mode);
     } catch (e) {
         console.error("Could not fetch email config:", e);
     }
 }
 
-async function toggleEmailNotifications(e) {
-    const isEnabled = e.target.checked;
+async function onEmailModeChanged(e) {
+    const newMode = e.target.value;
+    
+    // Pre-update checkboxes for snappy feel
+    if (newMode === 'all') {
+        if (els.emailChkStatus) els.emailChkStatus.checked = true;
+        if (els.emailChkErrors) els.emailChkErrors.checked = true;
+        if (els.emailChkOffline) els.emailChkOffline.checked = true;
+    } else if (newMode === 'alerts_only') {
+        if (els.emailChkStatus) els.emailChkStatus.checked = false;
+        if (els.emailChkErrors) els.emailChkErrors.checked = true;
+        if (els.emailChkOffline) els.emailChkOffline.checked = true;
+    } else if (newMode === 'off') {
+        if (els.emailChkStatus) els.emailChkStatus.checked = false;
+        if (els.emailChkErrors) els.emailChkErrors.checked = false;
+        if (els.emailChkOffline) els.emailChkOffline.checked = false;
+    }
+    
+    updateEmailBadge(newMode);
+
     try {
         const res = await fetch('/api/email_config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email_enabled: isEnabled })
+            body: JSON.stringify({ email_mode: newMode })
         });
-        if (!res.ok) throw new Error('Failed to update email config');
+        if (!res.ok) throw new Error('Failed to update email mode');
+        const data = await res.json();
+        updateEmailBadge(data.email_mode);
+        if (data.email_mode !== 'custom' && els.emailCustomOption) {
+            els.emailCustomOption.style.display = 'none';
+        }
     } catch (error) {
-        console.error("Error updating email config:", error);
-        // Revert toggle on failure
-        e.target.checked = !isEnabled;
-        alert("Failed to update email settings.");
+        console.error("Error updating email mode:", error);
+        alert("Failed to update email mode.");
+        fetchEmailConfig();
+    }
+}
+
+async function onEmailCheckboxChanged() {
+    const statusVal = els.emailChkStatus ? els.emailChkStatus.checked : false;
+    const errorsVal = els.emailChkErrors ? els.emailChkErrors.checked : false;
+    const offlineVal = els.emailChkOffline ? els.emailChkOffline.checked : false;
+
+    try {
+        const res = await fetch('/api/email_config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                include_status_check: statusVal,
+                include_errors: errorsVal,
+                include_offline: offlineVal
+            })
+        });
+        if (!res.ok) throw new Error('Failed to update email preferences');
+        const data = await res.json();
+
+        if (els.emailModeSelect) {
+            if (data.email_mode === 'custom') {
+                if (els.emailCustomOption) els.emailCustomOption.style.display = 'block';
+                els.emailModeSelect.value = 'custom';
+            } else {
+                if (els.emailCustomOption) els.emailCustomOption.style.display = 'none';
+                els.emailModeSelect.value = data.email_mode;
+            }
+        }
+        updateEmailBadge(data.email_mode);
+    } catch (error) {
+        console.error("Error updating email preferences:", error);
+        alert("Failed to update notification preferences.");
+        fetchEmailConfig();
+    }
+}
+
+async function onTestEmailClicked() {
+    if (!els.testEmailBtn) return;
+    
+    els.testEmailBtn.disabled = true;
+    if (els.testEmailText) els.testEmailText.textContent = "Sending Test Email...";
+    if (els.testEmailIcon) els.testEmailIcon.textContent = "⏳";
+    if (els.testEmailMsg) els.testEmailMsg.style.display = "none";
+
+    try {
+        const res = await fetch('/api/email_test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+        });
+        const data = await res.json();
+        
+        if (els.testEmailMsg) {
+            els.testEmailMsg.style.display = "block";
+            if (res.ok) {
+                els.testEmailMsg.style.color = "var(--accent-green)";
+                els.testEmailMsg.textContent = "✓ " + (data.message || "Test email dispatched successfully! Check your inbox.");
+            } else {
+                els.testEmailMsg.style.color = "var(--accent-red)";
+                els.testEmailMsg.textContent = "✗ " + (data.message || "Failed to dispatch test email.");
+            }
+            setTimeout(() => {
+                if (els.testEmailMsg) els.testEmailMsg.style.display = "none";
+            }, 7000);
+        }
+    } catch (err) {
+        if (els.testEmailMsg) {
+            els.testEmailMsg.style.display = "block";
+            els.testEmailMsg.style.color = "var(--accent-red)";
+            els.testEmailMsg.textContent = "✗ Network error testing email.";
+        }
+    } finally {
+        els.testEmailBtn.disabled = false;
+        if (els.testEmailText) els.testEmailText.textContent = "Send Test Email";
+        if (els.testEmailIcon) els.testEmailIcon.textContent = "📧";
     }
 }
 

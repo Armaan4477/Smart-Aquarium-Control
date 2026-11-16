@@ -190,7 +190,14 @@ def _poll_errors():
         email_tracking_state["last_periodic_email_slot"] = current_slot
         periodic_due = False
 
-    needs_email = (new_errors > 0) or periodic_due
+    # Check preferences for periodic status checks
+    if periodic_due and not mailer.is_status_check_enabled():
+        log.debug("Periodic status check slot %d due, but suppressed by email configuration.", current_slot)
+        email_tracking_state["last_periodic_email_slot"] = current_slot
+        periodic_due = False
+
+    send_errors = (new_errors > 0) and mailer.is_error_alerts_enabled()
+    needs_email = send_errors or periodic_due
 
     if needs_email:
         # Re-fetch the latest status so the email contains the freshest data
@@ -206,16 +213,17 @@ def _poll_errors():
             "uptime_days": uptime_sec // 86400,
         }
 
-        if new_errors & (1 << 0):
-            mailer.send_email_report("WiFi Disconnected Error", email_data)
-        if new_errors & (1 << 1):
-            mailer.send_email_report("Time Sync Error", email_data)
-        if new_errors & (1 << 2):
-            mailer.send_email_report("Water Temperature Sensor Error", email_data)
-        if new_errors & (1 << 3):
-            mailer.send_email_report("Ambient Temperature Sensor Error", email_data)
-        if new_errors & (1 << 4):
-            mailer.send_email_report("External RTC Error", email_data)
+        if send_errors:
+            if new_errors & (1 << 0):
+                mailer.send_email_report("WiFi Disconnected Error", email_data)
+            if new_errors & (1 << 1):
+                mailer.send_email_report("Time Sync Error", email_data)
+            if new_errors & (1 << 2):
+                mailer.send_email_report("Water Temperature Sensor Error", email_data)
+            if new_errors & (1 << 3):
+                mailer.send_email_report("Ambient Temperature Sensor Error", email_data)
+            if new_errors & (1 << 4):
+                mailer.send_email_report("External RTC Error", email_data)
         
         if periodic_due:
             mailer.send_email_report("Status Check", email_data)

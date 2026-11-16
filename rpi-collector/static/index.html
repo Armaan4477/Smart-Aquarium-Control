@@ -204,19 +204,62 @@
 
             <!-- System Settings -->
             <section class="glass-panel settings-section">
-                <div class="section-header">
-                    <h2>System Settings</h2>
+                <div class="section-header" style="display: flex; justify-content: space-between; align-items: center;">
+                    <h2>Email Notification Settings</h2>
+                    <span id="email-status-badge" class="badge" style="padding: 4px 10px; border-radius: 99px; font-size: 0.75rem; font-weight: 700;">Loading...</span>
                 </div>
                 <div class="settings-container">
-                    <div class="setting-row">
-                        <div class="setting-info">
-                            <h3>Email Notifications</h3>
-                            <p>Enable or disable automated email alerts for system events and errors.</p>
+                    <div class="setting-row" style="flex-wrap: wrap; align-items: flex-start; border-bottom: 1px solid rgba(255, 255, 255, 0.08); padding-bottom: 1.25rem;">
+                        <div class="setting-info" style="max-width: 440px;">
+                            <h3>Notification Level</h3>
+                            <p>Choose what emails the Raspberry Pi Collector sends to your inbox.</p>
+                            <p id="email-recipient-info" style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 6px;">
+                                Recipient: <span id="email-recipient-text" style="color: var(--accent-blue);">--</span>
+                            </p>
                         </div>
-                        <div class="setting-control">
-                            <label class="toggle-switch">
-                                <input type="checkbox" id="email-toggle">
-                                <span class="slider"></span>
+                        <div class="setting-control" style="display: flex; flex-direction: column; gap: 8px; min-width: 260px;">
+                            <select id="email-mode-select" class="glass-input" style="font-weight: 600; padding: 0.55rem 0.85rem; cursor: pointer;">
+                                <option value="all">📩 All Emails (Status + Alerts)</option>
+                                <option value="alerts_only">⚠️ Alerts Only (Errors &amp; Offline)</option>
+                                <option value="off">🔕 Completely Off (No Emails)</option>
+                                <option value="custom" id="email-mode-custom-option" style="display: none;">⚙️ Custom Selection</option>
+                            </select>
+                            <button id="test-email-btn" class="glass-button" style="display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 0.8rem; padding: 0.5rem 0.85rem;">
+                                <span id="test-email-icon">📧</span>
+                                <span id="test-email-text">Send Test Email</span>
+                            </button>
+                            <div id="test-email-msg" style="display: none; font-size: 0.75rem; text-align: center; margin-top: 2px;"></div>
+                        </div>
+                    </div>
+
+                    <!-- Granular Category Options -->
+                    <div id="granular-email-options" style="padding-top: 1rem;">
+                        <div style="font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 0.85rem;">
+                            Notification Categories
+                        </div>
+                        <div style="display: flex; flex-direction: column; gap: 0.85rem;">
+                            <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 0.88rem;">
+                                <input type="checkbox" id="email-chk-status" style="margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent-blue); cursor: pointer;">
+                                <div>
+                                    <span style="font-weight: 600;">Routine Status Checks</span>
+                                    <div style="color: var(--text-secondary); font-size: 0.78rem; margin-top: 2px;">Periodic system telemetry &amp; temperature report every 90 minutes.</div>
+                                </div>
+                            </label>
+
+                            <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 0.88rem;">
+                                <input type="checkbox" id="email-chk-errors" style="margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent-blue); cursor: pointer;">
+                                <div>
+                                    <span style="font-weight: 600;">Critical System Errors</span>
+                                    <div style="color: var(--text-secondary); font-size: 0.78rem; margin-top: 2px;">Immediate alerts for water/ambient sensor failures, RTC faults, and WiFi disconnects.</div>
+                                </div>
+                            </label>
+
+                            <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 0.88rem;">
+                                <input type="checkbox" id="email-chk-offline" style="margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent-blue); cursor: pointer;">
+                                <div>
+                                    <span style="font-weight: 600;">ESP32 Connectivity Alerts</span>
+                                    <div style="color: var(--text-secondary); font-size: 0.78rem; margin-top: 2px;">Alerts when ESP32 misses pings (goes offline) and when connection is restored.</div>
+                                </div>
                             </label>
                         </div>
                     </div>

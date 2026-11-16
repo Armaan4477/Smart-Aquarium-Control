@@ -40,3 +40,10 @@ EMAIL_SENDER_PASSWORD = "your-app-specific-password"
 EMAIL_RECIPIENT = "recipient@gmail.com"
 EMAIL_SUBJECT = "Aquarium Control Logs"
 
+# Notification options:
+# "all"         — All emails: periodic status checks (every 90m), system errors, and offline/online alerts
+# "alerts_only" — Critical alerts only: system errors and offline/online alerts (no routine status checks)
+# "off"         — Disable all email notifications
+DEFAULT_EMAIL_MODE = "all"
+
+

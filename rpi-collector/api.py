@@ -9,6 +9,7 @@ import re
 from flask import Flask, jsonify, request, abort, Response
 import db
 import collector
+import mailer
 import config
 import requests
 
@@ -156,16 +157,53 @@ def force_refresh():
 @app.get("/api/email_config")
 def get_email_config():
     """Return email notification configuration."""
-    is_enabled = db.get_state("email_enabled", "1")
-    return jsonify({"email_enabled": is_enabled == "1"})
+    mode = mailer.get_email_mode()
+    prefs = mailer.get_email_preferences()
+    return jsonify({
+        "email_enabled": mode != "off",
+        "email_mode": mode,
+        "include_status_check": prefs["status_checks"],
+        "include_errors": prefs["errors"],
+        "include_offline": prefs["offline"],
+        "recipient": getattr(config, "EMAIL_RECIPIENT", ""),
+        "sender": getattr(config, "EMAIL_SENDER_ACCOUNT", ""),
+    })
 
 @app.post("/api/email_config")
 def set_email_config():
     """Update email notification configuration."""
-    data = request.json
-    if data and "email_enabled" in data:
-        db.set_state("email_enabled", "1" if data["email_enabled"] else "0")
-    return jsonify({"status": "ok"})
+    data = request.json or {}
+    if "email_mode" in data:
+        mailer.set_email_mode(data["email_mode"])
+    elif "email_enabled" in data:
+        mailer.set_email_mode("all" if data["email_enabled"] else "off")
+
+    if any(k in data for k in ("include_status_check", "include_errors", "include_offline")):
+        mailer.set_email_preferences(
+            status_checks=data.get("include_status_check"),
+            errors=data.get("include_errors"),
+            offline=data.get("include_offline"),
+        )
+
+    mode = mailer.get_email_mode()
+    prefs = mailer.get_email_preferences()
+    return jsonify({
+        "status": "ok",
+        "email_mode": mode,
+        "email_enabled": mode != "off",
+        "include_status_check": prefs["status_checks"],
+        "include_errors": prefs["errors"],
+        "include_offline": prefs["offline"],
+    })
+
+@app.post("/api/email_test")
+def test_email():
+    """Send a test email notification to verify SMTP delivery."""
+    success, msg = mailer.send_test_email()
+    if success:
+        return jsonify({"status": "ok", "message": msg})
+    else:
+        return jsonify({"status": "error", "message": msg}), 500
 
 
 @app.get("/api/maintenance")

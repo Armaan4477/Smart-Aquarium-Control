@@ -74,6 +74,102 @@ _retry_thread = threading.Thread(target=_retry_pending, name="mailer_retry", dae
 _retry_thread.start()
 
 
+# ── Notification mode & preference management ──────────────────────────────
+
+def get_email_mode() -> str:
+    """Return the active notification mode: 'all', 'alerts_only', 'off', or 'custom'."""
+    stored_mode = db.get_state("email_mode")
+    if stored_mode in ("all", "alerts_only", "off", "custom"):
+        return stored_mode
+
+    # Migrate from legacy email_enabled if email_mode is not yet recorded
+    legacy_enabled = db.get_state("email_enabled")
+    if legacy_enabled is not None:
+        return "off" if legacy_enabled == "0" else "all"
+
+    return getattr(config, "DEFAULT_EMAIL_MODE", "all")
+
+
+def get_email_preferences() -> dict:
+    """Return enabled categories based on the current mode and stored state."""
+    mode = get_email_mode()
+    if mode == "off":
+        return {"status_checks": False, "errors": False, "offline": False}
+    elif mode == "alerts_only":
+        return {"status_checks": False, "errors": True, "offline": True}
+    elif mode == "all":
+        return {"status_checks": True, "errors": True, "offline": True}
+    else:  # custom
+        return {
+            "status_checks": db.get_state("email_pref_status", "1") == "1",
+            "errors": db.get_state("email_pref_errors", "1") == "1",
+            "offline": db.get_state("email_pref_offline", "1") == "1",
+        }
+
+
+def set_email_mode(mode: str) -> None:
+    """Set the notification mode ('all', 'alerts_only', 'off', or 'custom')."""
+    if mode not in ("all", "alerts_only", "off", "custom"):
+        mode = "all"
+
+    db.set_state("email_mode", mode)
+    db.set_state("email_enabled", "0" if mode == "off" else "1")
+
+    if mode == "all":
+        db.set_state("email_pref_status", "1")
+        db.set_state("email_pref_errors", "1")
+        db.set_state("email_pref_offline", "1")
+    elif mode == "alerts_only":
+        db.set_state("email_pref_status", "0")
+        db.set_state("email_pref_errors", "1")
+        db.set_state("email_pref_offline", "1")
+    elif mode == "off":
+        db.set_state("email_pref_status", "0")
+        db.set_state("email_pref_errors", "0")
+        db.set_state("email_pref_offline", "0")
+    log.info("Email notification mode updated to: %s", mode)
+
+
+def set_email_preferences(status_checks=None, errors=None, offline=None) -> None:
+    """Update granular categories and automatically resolve the mode."""
+    prefs = get_email_preferences()
+    if status_checks is not None:
+        prefs["status_checks"] = bool(status_checks)
+    if errors is not None:
+        prefs["errors"] = bool(errors)
+    if offline is not None:
+        prefs["offline"] = bool(offline)
+
+    # Resolve mode based on selection
+    if not prefs["status_checks"] and not prefs["errors"] and not prefs["offline"]:
+        resolved_mode = "off"
+    elif not prefs["status_checks"] and prefs["errors"] and prefs["offline"]:
+        resolved_mode = "alerts_only"
+    elif prefs["status_checks"] and prefs["errors"] and prefs["offline"]:
+        resolved_mode = "all"
+    else:
+        resolved_mode = "custom"
+
+    db.set_state("email_pref_status", "1" if prefs["status_checks"] else "0")
+    db.set_state("email_pref_errors", "1" if prefs["errors"] else "0")
+    db.set_state("email_pref_offline", "1" if prefs["offline"] else "0")
+    db.set_state("email_mode", resolved_mode)
+    db.set_state("email_enabled", "0" if resolved_mode == "off" else "1")
+    log.info("Email preferences updated: %s (mode=%s)", prefs, resolved_mode)
+
+
+def is_status_check_enabled() -> bool:
+    return get_email_preferences()["status_checks"]
+
+
+def is_error_alerts_enabled() -> bool:
+    return get_email_preferences()["errors"]
+
+
+def is_offline_alerts_enabled() -> bool:
+    return get_email_preferences()["offline"]
+
+
 # ── shared helpers ─────────────────────────────────────────────────────────
 
 def _now_str() -> str:
@@ -81,9 +177,9 @@ def _now_str() -> str:
 
 
 def _send_now(subject: str, body_plain: str, body_html: str, attachment_bytes: bytes | None = None,
-              attachment_name: str = "logs.txt") -> None:
+              attachment_name: str = "logs.txt", bypass_enabled_check: bool = False) -> None:
     """Low-level helper that builds and sends a MIME email (no internet check)."""
-    if db.get_state("email_enabled", "1") != "1":
+    if not bypass_enabled_check and db.get_state("email_enabled", "1") != "1":
         log.info("Email notifications disabled. Skipping email: %s", subject)
         return
 
@@ -119,17 +215,21 @@ def _send_now(subject: str, body_plain: str, body_html: str, attachment_bytes: b
         log.info("Email sent successfully.")
     except Exception as exc:
         log.error("Failed to send email: %s", exc)
+        raise
 
 
 def _send(subject: str, body_plain: str, body_html: str, attachment_bytes: bytes | None = None,
-          attachment_name: str = "logs.txt") -> None:
+          attachment_name: str = "logs.txt", bypass_enabled_check: bool = False) -> None:
     """Send an email, queuing it if internet is currently unavailable."""
-    if db.get_state("email_enabled", "1") != "1":
+    if not bypass_enabled_check and db.get_state("email_enabled", "1") != "1":
         log.info("Email notifications disabled. Skipping queue/send for: %s", subject)
         return
 
     if _check_internet():
-        _send_now(subject, body_plain, body_html, attachment_bytes, attachment_name)
+        try:
+            _send_now(subject, body_plain, body_html, attachment_bytes, attachment_name, bypass_enabled_check)
+        except Exception:
+            pass
     else:
         _enqueue(subject, body_plain, body_html, attachment_bytes, attachment_name)
 
@@ -240,6 +340,16 @@ def _html_wrap(header_html: str, content_html: str, footer_note: str = "") -> st
 
 def send_email_report(trigger: str, status_data: dict) -> None:
     """Constructs and sends the styled HTML status-report email."""
+    is_status_check = (trigger == "Status Check")
+
+    if is_status_check:
+        if not is_status_check_enabled():
+            log.info("Periodic Status Check email skipped (disabled by email mode: %s).", get_email_mode())
+            return
+    else:
+        if not is_error_alerts_enabled():
+            log.info("Error alert email skipped (disabled by email mode: %s, trigger: %s).", get_email_mode(), trigger)
+            return
 
     # ── Fetch logs ──
     log_entries: list[str] = []
@@ -415,6 +525,10 @@ def send_email_report(trigger: str, status_data: dict) -> None:
 
 def send_offline_email() -> None:
     """Sends a styled alert email when the ESP32 goes offline."""
+    if not is_offline_alerts_enabled():
+        log.info("ESP32 Offline alert email skipped (disabled by email mode: %s).", get_email_mode())
+        return
+
     now_str = _now_str()
 
     header_html = f"""
@@ -465,6 +579,10 @@ def send_offline_email() -> None:
 
 def send_online_email() -> None:
     """Sends a styled confirmation email when the ESP32 comes back online."""
+    if not is_offline_alerts_enabled():
+        log.info("ESP32 Back Online alert email skipped (disabled by email mode: %s).", get_email_mode())
+        return
+
     now_str = _now_str()
 
     header_html = f"""
@@ -503,3 +621,90 @@ def send_online_email() -> None:
 
     subject = f"{getattr(config, 'EMAIL_SUBJECT', 'Aquarium Control')} – ESP32 Back Online"
     _send(subject, plain, html)
+
+
+# ── send_test_email ────────────────────────────────────────────────────────
+
+def send_test_email() -> tuple[bool, str]:
+    """Send an immediate test email to verify SMTP credentials and delivery."""
+    sender = getattr(config, "EMAIL_SENDER_ACCOUNT", None)
+    pwd = getattr(config, "EMAIL_SENDER_PASSWORD", None)
+    recipient = getattr(config, "EMAIL_RECIPIENT", None)
+
+    if not sender or not pwd:
+        return False, "Missing EMAIL_SENDER_ACCOUNT or EMAIL_SENDER_PASSWORD in config.py"
+    if not recipient:
+        return False, "Missing EMAIL_RECIPIENT in config.py"
+
+    now_str = _now_str()
+    mode = get_email_mode()
+    prefs = get_email_preferences()
+
+    mode_label = {
+        "all": "All Emails (Status Checks + Alerts)",
+        "alerts_only": "Alerts Only (Errors & Offline Alerts)",
+        "off": "Completely Off",
+        "custom": "Custom Selection",
+    }.get(mode, mode.title())
+
+    header_html = f"""
+    <div class="header">
+      <h1>Aquarium Control System</h1>
+      <p>SMTP Test Notification &nbsp;·&nbsp; {now_str}</p>
+      <span class="badge badge-ok">Test Notification</span>
+    </div>"""
+
+    content_html = f"""
+    <div class="section">
+      <div class="section-title">Configuration Test Details</div>
+      <div class="grid">
+        <div class="row">
+          <div class="cell-label">Status</div>
+          <div class="cell-value" style="color:#4ade80;font-weight:700;">SMTP Delivery Successful</div>
+        </div>
+        <div class="row">
+          <div class="cell-label">Timestamp</div>
+          <div class="cell-value">{now_str}</div>
+        </div>
+        <div class="row">
+          <div class="cell-label">Active Notification Mode</div>
+          <div class="cell-value">{mode_label}</div>
+        </div>
+        <div class="row">
+          <div class="cell-label">Status Checks (every 90m)</div>
+          <div class="cell-value">{'Enabled' if prefs['status_checks'] else 'Disabled'}</div>
+        </div>
+        <div class="row">
+          <div class="cell-label">Critical Error Alerts</div>
+          <div class="cell-value">{'Enabled' if prefs['errors'] else 'Disabled'}</div>
+        </div>
+        <div class="row">
+          <div class="cell-label">Connectivity Alerts</div>
+          <div class="cell-value">{'Enabled' if prefs['offline'] else 'Disabled'}</div>
+        </div>
+      </div>
+    </div>
+    <div class="section" style="text-align:center;padding:28px;">
+      <div style="font-size:14px;color:#94a3b8;line-height:1.7;">
+        This test confirms that your Raspberry Pi Collector can successfully reach the SMTP server<br>
+        and deliver notifications to <strong>{recipient}</strong>.
+      </div>
+    </div>"""
+
+    html = _html_wrap(header_html, content_html, footer_note="SMTP Configuration Test")
+    plain = (
+        f"Aquarium Control System — SMTP Test Notification\n"
+        f"Timestamp: {now_str}\n\n"
+        f"SMTP delivery test was successful!\n"
+        f"Active Mode: {mode_label}\n"
+        f"Recipient: {recipient}\n"
+    )
+
+    subject = f"{getattr(config, 'EMAIL_SUBJECT', 'Aquarium Control')} – SMTP Test"
+    try:
+        _send_now(subject, plain, html, bypass_enabled_check=True)
+        return True, f"Test email sent successfully to {recipient}"
+    except Exception as exc:
+        log.error("Failed to send test email: %s", exc)
+        return False, str(exc)
+
