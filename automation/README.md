@@ -20,17 +20,15 @@ This directory contains the firmware for the ESP32-based hardware controller. It
   - **Relay 2**: Main Light (supports startup color-cycle sequences)
   - **Relay 3**: Air Pump
   - **Relay 4**: Secondary Light Control (synchronized with Relay 2)
-- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features customizable display schedules, physical override modes to prevent light pollution and dynamic error state visualization (displays blinking "E" for active errors and "--" for acknowledged errors).
-- **Physical Manual Overrides**: Hardware switches to temporarily bypass automation:
+- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features customizable display schedules, physical override modes to prevent light pollution, dynamic error state visualization (blinking "E" for active errors, "--" for acknowledged errors), and smart dirty-frame rendering over a mutex-guarded I2C bus.
+- **Physical Manual Overrides with Absolute Priority**: Hardware switches to immediately bypass automation regardless of software schedules or active Feeding Mode:
   - **Switch 1**: Overrides Wave Maker (Relay 1) & Air Pump (Relay 3)
   - **Switch 2**: Overrides Main Light (Relay 2 & 4)
-- **Comprehensive Logging & Alerts**:
-  - Persistent event logging stored on LittleFS.
-  - Automated email notifications for system startups, periodic status checks and sensor errors (Email functionality is disabled by default to prevent startup errors until safely configured via the UI).
-  - Dedicated hardware LED and WebUI pop-ups for immediate visual error indication.
+- **High-Efficiency In-Memory Logging**: Thread-safe static in-memory circular ring buffer delivers microsecond log streaming to HTTP clients with zero heap fragmentation, periodically syncing to LittleFS without repetitive flash parsing.
+- **Automated Alerts**: Automated email notifications for system startups, periodic status checks and sensor errors (Email functionality is disabled by default to prevent startup errors until safely configured via the UI), paired with NeoPixel status LED and WebUI pop-ups.
 - **Modular Web Interface**: Web pages are compartmentalized into separate header files (`page_*.h`) for clean code organization and maintainability.
 - **Robust Timekeeping**: Hardware-backed time tracking using a DS1307 external RTC (Real-Time Clock) ensures time persists across power losses, paired with automatic daily NTP synchronization and drift correction.
-- **System Stability**: Optimized FreeRTOS task scheduling to prevent Watchdog Timer (WDT) resets, ensuring continuous and reliable long-term operation.
+- **Zero-Heap Telemetry & Concurrency**: Complete FreeRTOS thread safety (`stateMutex`, `i2cMutex`, `sensorMutex`) separates Core 0 network operations from Core 1 control/WebSocket execution. Dynamic `String` allocations in hot paths are replaced with static stack buffers and `snprintf`. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes.
 
 ---
 
@@ -58,7 +56,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 | **Relay 4 (Secondary Light)**| `GPIO 25` | |
 | **Switch 1 (Override 1)** | `GPIO 33` | Connect to GND via switch |
 | **Switch 2 (Override 2)** | `GPIO 32` | Connect to GND via switch |
-| **Error LED** | `GPIO 2` | |
+| **Status / Error LED** | `GPIO 4` | NeoPixel WS2812B RGB Data |
 | **Water Temp Sensor** | `GPIO 26` | Requires 4.7kΩ pull-up resistor |
 | **Ambient DHT22 Sensor** | `GPIO 27` | Measures ambient temp & humidity |
 | **I2C SDA** | `GPIO 21` | I2C Data (Shared by OLED and DS1307 RTC) |
@@ -85,7 +83,10 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 4. **Review Deployment Settings**: 
    - Update the `allowedIPs` list to match your local network devices.
    - Adjust sensor addresses (`sensorAddress`, `externalSensorAddress`).
-5. **Upload**: Flash the code to your ESP32.
+5. **Configure Board & Upload**: 
+   - Board: `ESP32 Dev Module` (or your specific ESP32 board).
+   - **Partition Scheme**: Select **`Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)`** (`min_spiffs`) to ensure adequate space for dual-partition OTA updates and rollbacks.
+   - Flash the code to your ESP32.
 6. **Initial Setup (Wi-Fi Provisioning)**: Connect your device to the ESP32's fallback access point (`ESP32_Aquarium` / `aquarium123`). Navigate to `http://192.168.4.1` in your browser.
 7. **Configure Wi-Fi**: Go to the **WiFi Config** page in the Web UI to scan for networks and save your local Wi-Fi credentials. The ESP32 will reboot and connect to your network.
 8. **Access**: Once connected to your local network, navigate to the ESP32's assigned IP address in your web browser.

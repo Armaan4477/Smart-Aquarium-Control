@@ -41,15 +41,67 @@ Before building or running the container, ensure the variables in [`config.py`](
 | `POLL_ERROR_INTERVAL` | `30` | Seconds between error checks & email alerts |
 | `PING_INTERVAL` | `10` | Seconds between health check pings |
 | `RETENTION_DAYS` | `30` | Records older than this are automatically purged |
+| `API_HOST` | `0.0.0.0` | Bind address for the collector API server |
 | `API_PORT` | `5050` | LAN port for the historical query API |
-| `SMTP_HOST` | `smtp.gmail.com`| SMTP server address for RPi email notifications |
-| `SMTP_PORT` | `465` | SMTP server port |
-| `EMAIL_SENDER_ACCOUNT`| (empty) | Your sender email address |
-| `EMAIL_SENDER_PASSWORD`| (empty) | Your app-specific email password |
-| `EMAIL_RECIPIENT`| (empty) | Destination email address for alerts |
-| `EMAIL_SUBJECT` | `Aquarium Control Logs` | Subject line for notification emails |
+| `DB_PATH` | `/data/aquarium.db` | Path to the SQLite database inside the container |
+| `REQUEST_TIMEOUT` | `10` | Seconds before HTTP requests to the ESP32 time out |
+| `DEFAULT_EMAIL_MODE` | `off` | First-boot notification level: `all`, `alerts_only`, or `off` (overridden by DB after first save) |
+| `DEFAULT_SMTP_HOST` | `smtp.gmail.com` | First-boot SMTP server address (overridden by DB after first save) |
+| `DEFAULT_SMTP_PORT` | `465` | First-boot SMTP server port (overridden by DB after first save) |
+| `DEFAULT_SMTP_SUBJECT` | `Aquarium Control Logs` | First-boot email subject line (overridden by DB after first save) |
+
+**Note**: SMTP credentials (sender, password, recipient) have no meaningful defaults in `config.py` and must be configured via the Web Dashboard. All email and SMTP settings persist across container rebuilds in the SQLite database (`collector_state` table); `config.py` values are only used as a fallback on the very first boot before anything has been saved to the DB.
 
 **Note**: If you modify `config.py` while the container is running, you must rebuild it for changes to take effect: `docker compose up -d --build`
+
+> [!NOTE]
+> Email and SMTP settings saved via the Web Dashboard are stored in the SQLite database and take immediate effect. Only the `ESP32_*`, polling intervals, `API_PORT`, `DB_PATH`, `REQUEST_TIMEOUT`, and `RETENTION_DAYS` values require a container rebuild when changed in `config.py`.
+
+---
+
+## Email Notifications
+
+The collector includes a flexible SMTP reporting engine that can deliver health summaries and critical alarms. Email notification preferences and full SMTP credentials (sender, app password, recipient, server host, port) can be configured and tested directly from the Collector Web Dashboard, persisting across container rebuilds and restarts in the SQLite database (`collector_state` table).
+
+### In-Dashboard SMTP Configuration
+
+Rather than hardcoding credentials into files, you can configure your email provider directly in the Web Dashboard:
+- **Sender Email Account**: The email address used to send alerts (e.g., `aquarium.sender@gmail.com`).
+- **Sender App Password**: App-specific password (for Gmail, generate an App Password with 2-Step Verification enabled).
+- **Recipient Email**: Where alert and status emails are delivered.
+- **SMTP Host & Port**: Defaults to `smtp.gmail.com` on port `465` (SSL) or port `587` (STARTTLS).
+- Click **Save Email Settings** to save credentials persistently to the SQLite database.
+
+### Notification Levels
+
+| Mode | Description | Included Notifications |
+|---|---|---|
+| **All Emails (`all`)** | Complete reporting | Routine 90-minute status reports, critical error alerts, and ESP32 offline/online notifications. |
+| **Alerts Only (`alerts_only`)** | Essential alarms only | Critical sensor/RTC errors and ESP32 offline/online notifications. Suppresses routine 90-minute status reports. |
+| **Custom (`custom`)** | Fine-grained control | Individual categories toggled independently (resolved automatically when using the granular toggles). |
+| **Off (`off`)** | Complete silence | Disables all outgoing email notifications entirely. |
+
+### Granular Category Control
+
+You can also customize individual notification categories independently:
+- **Periodic Status Checks (`status_checks`)**: Dispatches a comprehensive report every 90 minutes detailing water/ambient temperatures, humidity, relay runtimes, and collector health.
+- **System & Sensor Errors (`errors`)**: Sends immediate alerts if a sensor fails (DS18B20 or DHT22), an I2C communication fault occurs, or an RTC error is detected.
+- **ESP32 Offline / Online Alerts (`offline`)**: Alerts you when the ESP32 stops responding to health checks or recovers connectivity.
+
+*Preferences modified in the Web UI are persisted in the SQLite database (`collector_state` table) and will persist across container rebuilds and restarts.*
+
+### On-Demand Test Email
+
+To verify your SMTP configuration without waiting for a scheduled report or inducing a sensor fault:
+- Click the **Send Test Email** button under the Email Notifications card on the Web Dashboard.
+- Alternatively, send a POST request to `/api/email_test`:
+  ```bash
+  curl -X POST http://<rpi-ip>:5050/api/email_test
+  ```
+
+### Offline Email Queuing
+
+If the Raspberry Pi loses internet connectivity at the moment an email is triggered, the message is automatically queued in memory. A background retry thread checks every 15 seconds and drains the queue as soon as connectivity is restored — no emails are silently lost during transient network outages.
 
 ---
 
@@ -125,12 +177,12 @@ The collector exposes a local API for data visualization and querying. All endpo
 | `GET` | `/health` | Poll times, DB row counts, configuration state |
 | `POST` | `/api/force_refresh` | Manually force a fresh poll of status and logs from ESP32 |
 | `GET` | `/api/config` | Frontend configuration (ESP32 IP, etc.) |
-| `GET` | `/api/email_config` | Returns whether RPi email notifications are enabled |
-| `POST`| `/api/email_config` | Enable or disable RPi email notifications |
+| `GET` | `/api/email_config` | Returns current email notification mode (`all`, `alerts_only`, `custom`, `off`), categories, and recipient |
+| `POST`| `/api/email_config` | Updates notification mode (`all`, `alerts_only`, `custom`, `off`) or individual categories |
+| `POST`| `/api/email_test` | Dispatches an immediate test email to verify SMTP configuration |
 | `GET` | `/api/maintenance` | Return maintenance mode status (active state and until time) |
 | `POST`| `/api/maintenance` | Update maintenance mode (start or stop) |
 | `ANY` | `/proxy/<path>` | Proxies ESP32 WebUI, dynamically rewriting HTML/JS to bypass Chrome's Private Network Access (PNA) restrictions |
-
 ---
 
 ## ESP32 Integration

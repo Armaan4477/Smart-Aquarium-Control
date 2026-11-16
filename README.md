@@ -24,8 +24,8 @@ This repository is split into two primary components:
 - **Precision Environmental Monitoring:** Dual-sensor setup for tracking water temperature, alongside ambient temperature and humidity (via DHT22).
 - **Robust Hardware Controls:** Local OLED status display and physical override switches for immediate, web-free access.
 - **Historical Data Logging:** Automated data collection every 60 seconds, stored in an SQLite database for trend analysis.
-- **Reliable Alerting & Error Tracking:** Features dynamic UI pop-ups for immediate visual feedback, alongside automated email notifications for system startups, sensor failures and periodic health checks.
-- **High Stability:** Optimized FreeRTOS task scheduling ensures reliable long-term execution, prevents Watchdog Timer (WDT) resets, and utilizes staggered relay initialization to prevent power surges during startup.
+- **Reliable Alerting & Multi-Tier Email Notifications:** Features dynamic WebUI pop-ups and NeoPixel hardware status indications, paired with a multi-tiered email notification system supporting four selectable modes (**All Emails**, **Alerts Only** for critical errors and offline events, **Custom** for individual category control, or **Completely Off**), with on-demand SMTP delivery verification and automatic offline email queuing with background retry.
+- **Production-Grade Embedded Stability:** Zero-heap telemetry streaming, thread-safe FreeRTOS multi-core synchronization (`stateMutex`, `i2cMutex`), non-blocking hardware state machines (eliminating CPU freezes during light cycling and sensor reading), and an in-memory static ring buffer that eliminates flash wear and watchdog resets.
 - **Local Network Independence:** Fully offline-optimized, self-hosted web interface that operates entirely over your LAN without reliance on external cloud services or CDNs.
 
 ## Getting Started
