@@ -28,6 +28,7 @@ const els = {
     emailChkStatus: document.getElementById('email-chk-status'),
     emailChkErrors: document.getElementById('email-chk-errors'),
     emailChkOffline: document.getElementById('email-chk-offline'),
+    emailIntervalMinutes: document.getElementById('email-interval-minutes'),
     testEmailBtn: document.getElementById('test-email-btn'),
     testEmailText: document.getElementById('test-email-text'),
     testEmailMsg: document.getElementById('test-email-msg'),
@@ -82,6 +83,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (els.emailChkOffline) {
         els.emailChkOffline.addEventListener('change', onEmailCategoryToggleChanged);
+    }
+    if (els.emailIntervalMinutes) {
+        els.emailIntervalMinutes.addEventListener('change', onEmailIntervalChanged);
     }
     if (els.testEmailBtn) {
         els.testEmailBtn.addEventListener('click', onTestEmailClicked);
@@ -152,6 +156,11 @@ function applyEmailConfig(data) {
         if (els.emailChkStatus)  els.emailChkStatus.checked  = !!data.include_status_check;
         if (els.emailChkErrors)  els.emailChkErrors.checked   = !!data.include_errors;
         if (els.emailChkOffline) els.emailChkOffline.checked  = !!data.include_offline;
+
+        // ── Status check interval ──
+        if (els.emailIntervalMinutes && data.email_interval_minutes !== undefined) {
+            els.emailIntervalMinutes.value = data.email_interval_minutes;
+        }
 
     } finally {
         _emailUpdating = false;
@@ -310,6 +319,26 @@ async function onEmailCategoryToggleChanged() {
     }
 }
 
+async function onEmailIntervalChanged() {
+    if (_emailUpdating) return;
+    let mins = parseInt(els.emailIntervalMinutes ? els.emailIntervalMinutes.value : 90, 10);
+    if (isNaN(mins) || mins < 5) mins = 5;
+    if (mins > 1440) mins = 1440;
+    if (els.emailIntervalMinutes) els.emailIntervalMinutes.value = mins;
+
+    try {
+        const data = await _saveEmailConfig({
+            email_interval_minutes: mins
+        });
+        applyEmailConfig(data);
+        showEmailMessage(`Routine status check frequency set to every ${mins} minutes.`, true);
+    } catch (err) {
+        console.error('Error saving email interval:', err);
+        showEmailMessage('Failed to update email interval: ' + err.message, false);
+        await fetchEmailConfig();
+    }
+}
+
 /** Derive the named mode from three boolean pref flags. */
 function _resolveMode(status, errors, offline) {
     if (status && errors && offline)   return 'all';
@@ -330,6 +359,13 @@ async function onSaveSmtpClicked() {
         smtp_port: (els.smtpPort ? parseInt(els.smtpPort.value) || 465 : 465)
     };
 
+    if (els.emailIntervalMinutes && els.emailIntervalMinutes.value) {
+        const mins = parseInt(els.emailIntervalMinutes.value, 10);
+        if (!isNaN(mins) && mins >= 5 && mins <= 1440) {
+            payload.email_interval_minutes = mins;
+        }
+    }
+
     if (els.smtpPassword && els.smtpPassword.value.trim()) {
         payload.smtp_password = els.smtpPassword.value.trim();
     }
@@ -342,6 +378,7 @@ async function onSaveSmtpClicked() {
         });
         const data = await res.json();
         if (res.ok) {
+            applyEmailConfig(data);
             showEmailMessage("Email and SMTP settings saved successfully to database.", true);
             if (els.smtpPassword && payload.smtp_password) {
                 els.smtpPassword.value = '';
@@ -369,6 +406,12 @@ async function onTestEmailClicked() {
             smtp_host: (els.smtpHost ? els.smtpHost.value.trim() : "smtp.gmail.com"),
             smtp_port: (els.smtpPort ? parseInt(els.smtpPort.value) || 465 : 465)
         };
+        if (els.emailIntervalMinutes && els.emailIntervalMinutes.value) {
+            const mins = parseInt(els.emailIntervalMinutes.value, 10);
+            if (!isNaN(mins) && mins >= 5 && mins <= 1440) {
+                payload.email_interval_minutes = mins;
+            }
+        }
         if (els.smtpPassword && els.smtpPassword.value.trim()) {
             payload.smtp_password = els.smtpPassword.value.trim();
         }

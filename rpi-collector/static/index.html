@@ -240,12 +240,18 @@
                         </div>
 
                         <!-- Option 1: Routine Status Checks -->
-                        <div class="setting-row" style="padding: 0.75rem 0; border-top: 1px solid rgba(255, 255, 255, 0.04);">
-                            <div class="setting-info">
+                        <div class="setting-row" style="padding: 0.75rem 0; border-top: 1px solid rgba(255, 255, 255, 0.04); align-items: flex-start;">
+                            <div class="setting-info" style="flex: 1;">
                                 <h3 style="font-size: 0.95rem;">Routine Status Checks</h3>
-                                <p>Periodic system telemetry &amp; temperature report every 90 minutes.</p>
+                                <p>Periodic system telemetry &amp; temperature report.</p>
+                                <div style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem; flex-wrap: wrap;">
+                                    <span style="font-size: 0.8rem; color: var(--text-secondary);">Frequency:</span>
+                                    <span style="font-size: 0.8rem; color: var(--text-secondary);">Every</span>
+                                    <input type="number" id="email-interval-minutes" class="glass-input" min="5" max="1440" step="5" value="90" style="width: 75px; padding: 0.25rem 0.5rem; font-size: 0.82rem; text-align: center; border-radius: 6px;">
+                                    <span style="font-size: 0.8rem; color: var(--text-secondary);">minutes</span>
+                                </div>
                             </div>
-                            <div class="setting-control">
+                            <div class="setting-control" style="margin-top: 0.2rem;">
                                 <label class="toggle-switch">
                                     <input type="checkbox" id="email-chk-status">
                                     <span class="slider"></span>

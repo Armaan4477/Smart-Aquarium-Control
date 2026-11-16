@@ -76,15 +76,15 @@ Rather than hardcoding credentials into files, you can configure your email prov
 
 | Mode | Description | Included Notifications |
 |---|---|---|
-| **All Emails (`all`)** | Complete reporting | Routine 90-minute status reports, critical error alerts, and ESP32 offline/online notifications. |
-| **Alerts Only (`alerts_only`)** | Essential alarms only | Critical sensor/RTC errors and ESP32 offline/online notifications. Suppresses routine 90-minute status reports. |
+| **All Emails (`all`)** | Complete reporting | Routine status reports (configurable interval, default 90m), critical error alerts, and ESP32 offline/online notifications. |
+| **Alerts Only (`alerts_only`)** | Essential alarms only | Critical sensor/RTC errors and ESP32 offline/online notifications. Suppresses routine status reports. |
 | **Custom (`custom`)** | Fine-grained control | Individual categories toggled independently (resolved automatically when using the granular toggles). |
 | **Off (`off`)** | Complete silence | Disables all outgoing email notifications entirely. |
 
 ### Granular Category Control
 
 You can also customize individual notification categories independently:
-- **Periodic Status Checks (`status_checks`)**: Dispatches a comprehensive report every 90 minutes detailing water/ambient temperatures, humidity, relay runtimes, and collector health.
+- **Periodic Status Checks (`status_checks`)**: Dispatches a comprehensive telemetry report according to your configured interval (customizable in minutes via the Web UI, default 90 minutes) detailing water/ambient temperatures, humidity, relay runtimes, and collector health.
 - **System & Sensor Errors (`errors`)**: Sends immediate alerts if a sensor fails (DS18B20 or DHT22), an I2C communication fault occurs, or an RTC error is detected.
 - **ESP32 Offline / Online Alerts (`offline`)**: Alerts you when the ESP32 stops responding to health checks or recovers connectivity.
 

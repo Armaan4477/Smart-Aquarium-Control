@@ -23,9 +23,10 @@ last_logs_poll:   dict = {"time": None, "ok": None, "error": None}
 # Email tracking state
 email_tracking_state = {
     "last_active_errors": 0,
-    # Tracks which 90-minute slot index (since midnight) was last emailed.
-    # Initialised to the *current* slot so we don't fire immediately on start.
+    # Tracks the periodic status check slot index and the interval used.
+    # Initialised on first run to the current slot so we don't fire immediately on start.
     "last_periodic_email_slot": None,
+    "last_periodic_interval": None,
 }
 
 # Uptime and ping tracking state
@@ -138,18 +139,15 @@ def _poll_status():
         last_status_poll = {"time": now, "ok": False, "error": str(exc)}
 
 
-def _current_email_slot() -> int:
-    """Return the index of the current 90-minute slot since midnight (0-based).
+def _current_email_slot(interval: int) -> int:
+    """Return the slot index since epoch in local time for the given interval in minutes.
 
-    Slots are fixed to wall-clock time anchored at 00:00 local time:
-      slot 0  → 00:00 – 01:29
-      slot 1  → 01:30 – 02:59
-      slot 2  → 03:00 – 04:29
-      …and so on (16 slots per day).
+    Using cumulative local minutes (toordinal() * 1440 + hour * 60 + minute)
+    anchors slots to 00:00 local time and monotonically increases across days.
     """
     now = datetime.datetime.now()
-    minutes_since_midnight = now.hour * 60 + now.minute
-    return minutes_since_midnight // 90
+    minutes = now.toordinal() * 1440 + now.hour * 60 + now.minute
+    return minutes // max(5, interval)
 
 
 def _poll_errors():
@@ -167,14 +165,24 @@ def _poll_errors():
     new_errors = current_active_errors & ~last_errors
     email_tracking_state["last_active_errors"] = current_active_errors
 
-    # --- Fixed-schedule periodic email logic ---
-    # Determine which 90-minute wall-clock slot we are currently in.
-    current_slot = _current_email_slot()
+    # --- Configurable periodic status check email logic ---
+    current_interval = mailer.get_status_check_interval()
+    current_slot = _current_email_slot(current_interval)
 
-    # Initialise last_periodic_email_slot to the current slot on first run so
-    # we don't immediately fire an email on startup.
+    # Initialise on first run or when the interval changes so we don't
+    # immediately fire an email on startup or setting update.
     if email_tracking_state["last_periodic_email_slot"] is None:
         email_tracking_state["last_periodic_email_slot"] = current_slot
+        email_tracking_state["last_periodic_interval"] = current_interval
+    elif email_tracking_state.get("last_periodic_interval") != current_interval:
+        log.info(
+            "Periodic status email interval changed from %s to %s minutes; resetting slot to %d",
+            email_tracking_state.get("last_periodic_interval"),
+            current_interval,
+            current_slot,
+        )
+        email_tracking_state["last_periodic_email_slot"] = current_slot
+        email_tracking_state["last_periodic_interval"] = current_interval
 
     periodic_due = current_slot != email_tracking_state["last_periodic_email_slot"]
 

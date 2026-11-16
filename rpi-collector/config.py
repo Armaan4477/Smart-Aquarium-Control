@@ -39,10 +39,11 @@ REQUEST_TIMEOUT = 10   # seconds
 # fallback on the very first boot before anything has been saved to the DB.
 #
 # Notification mode options:
-#   "all"         — Periodic status checks (every 90 m) + error & offline alerts
+#   "all"         — Periodic status checks + error & offline alerts
 #   "alerts_only" — Error & offline alerts only (no routine status checks)
 #   "off"         — All email notifications disabled
 DEFAULT_EMAIL_MODE = "off"
+DEFAULT_EMAIL_INTERVAL_MINUTES = 90
 DEFAULT_SMTP_HOST  = "smtp.gmail.com"
 DEFAULT_SMTP_PORT  = 465
 DEFAULT_SMTP_SUBJECT = "Aquarium Control Logs"

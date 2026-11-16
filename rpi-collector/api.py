@@ -167,6 +167,7 @@ def get_email_config():
         "include_status_check": prefs["status_checks"],
         "include_errors": prefs["errors"],
         "include_offline": prefs["offline"],
+        "email_interval_minutes": mailer.get_status_check_interval(),
         "smtp_host": smtp["smtp_host"],
         "smtp_port": smtp["smtp_port"],
         "smtp_sender": smtp["smtp_sender"],
@@ -193,7 +194,11 @@ def set_email_config():
             smtp_subject=data.get("smtp_subject"),
         )
 
-    # 2. Determine the notification state from the request.
+    # 2. Update status check frequency interval if provided
+    if "email_interval_minutes" in data:
+        mailer.set_status_check_interval(data["email_interval_minutes"])
+
+    # 3. Determine the notification state from the request.
     #
     #    Priority order (most-specific wins):
     #      a) If per-category prefs are present, derive mode from them —
@@ -231,6 +236,7 @@ def set_email_config():
         "include_status_check": prefs["status_checks"],
         "include_errors": prefs["errors"],
         "include_offline": prefs["offline"],
+        "email_interval_minutes": mailer.get_status_check_interval(),
         "smtp_host": smtp["smtp_host"],
         "smtp_port": smtp["smtp_port"],
         "smtp_sender": smtp["smtp_sender"],

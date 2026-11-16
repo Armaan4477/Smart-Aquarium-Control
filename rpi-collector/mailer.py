@@ -170,6 +170,29 @@ def is_offline_alerts_enabled() -> bool:
     return get_email_preferences()["offline"]
 
 
+def get_status_check_interval() -> int:
+    """Return the status check email interval in minutes (5..1440, default 90)."""
+    raw = db.get_state("email_interval_minutes")
+    if raw is None:
+        return getattr(config, "DEFAULT_EMAIL_INTERVAL_MINUTES", 90)
+    try:
+        val = int(raw)
+        return max(5, min(1440, val))
+    except (ValueError, TypeError):
+        return 90
+
+
+def set_status_check_interval(minutes: int | str) -> int:
+    """Persist status check email interval in minutes (5..1440) to database."""
+    try:
+        val = max(5, min(1440, int(minutes)))
+    except (ValueError, TypeError):
+        val = 90
+    db.set_state("email_interval_minutes", str(val))
+    log.info("Email status check interval updated to: %d minutes", val)
+    return val
+
+
 # ── shared helpers ─────────────────────────────────────────────────────────
 
 def _now_str() -> str:
@@ -753,7 +776,7 @@ def send_test_email() -> tuple[bool, str]:
           <div class="cell-value">{mode_label}</div>
         </div>
         <div class="row">
-          <div class="cell-label">Status Checks (every 90m)</div>
+          <div class="cell-label">Status Checks (every {get_status_check_interval()}m)</div>
           <div class="cell-value">{'Enabled' if prefs['status_checks'] else 'Disabled'}</div>
         </div>
         <div class="row">
