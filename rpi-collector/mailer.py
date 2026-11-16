@@ -176,22 +176,91 @@ def _now_str() -> str:
     return datetime.datetime.now().astimezone().strftime("%d %b %Y, %H:%M:%S %Z")
 
 
+def get_smtp_config() -> dict:
+    """Return active SMTP configuration, reading from DB state first with config.py fallbacks."""
+    host = db.get_state("smtp_host")
+    if host is None:
+        host = getattr(config, "DEFAULT_SMTP_HOST", "smtp.gmail.com")
+
+    port_val = db.get_state("smtp_port")
+    if port_val is None:
+        port_val = getattr(config, "DEFAULT_SMTP_PORT", 465)
+    try:
+        port = int(port_val)
+    except (ValueError, TypeError):
+        port = 465
+
+    # Credentials have no meaningful default — always read from DB only
+    sender   = db.get_state("smtp_sender",   "") or ""
+    password = db.get_state("smtp_password", "") or ""
+    recipient = db.get_state("smtp_recipient", "") or ""
+
+    subject = db.get_state("smtp_subject")
+    if subject is None:
+        subject = getattr(config, "DEFAULT_SMTP_SUBJECT", "Aquarium Control Logs")
+
+    return {
+        "smtp_host": host,
+        "smtp_port": port,
+        "smtp_sender": sender,
+        "smtp_password": password,
+        "smtp_recipient": recipient,
+        "smtp_subject": subject,
+    }
+
+
+def set_smtp_config(
+    smtp_host: str | None = None,
+    smtp_port: int | str | None = None,
+    smtp_sender: str | None = None,
+    smtp_password: str | None = None,
+    smtp_recipient: str | None = None,
+    smtp_subject: str | None = None,
+) -> dict:
+    """Persist SMTP configuration to the database."""
+    if smtp_host is not None:
+        db.set_state("smtp_host", str(smtp_host).strip())
+    if smtp_port is not None:
+        try:
+            db.set_state("smtp_port", str(int(smtp_port)))
+        except (ValueError, TypeError):
+            pass
+    if smtp_sender is not None:
+        db.set_state("smtp_sender", str(smtp_sender).strip())
+    if smtp_password is not None and str(smtp_password).strip() != "":
+        db.set_state("smtp_password", str(smtp_password).strip())
+    if smtp_recipient is not None:
+        db.set_state("smtp_recipient", str(smtp_recipient).strip())
+    if smtp_subject is not None:
+        db.set_state("smtp_subject", str(smtp_subject).strip())
+
+    log.info("SMTP configuration updated in database.")
+    return get_smtp_config()
+
+
 def _send_now(subject: str, body_plain: str, body_html: str, attachment_bytes: bytes | None = None,
               attachment_name: str = "logs.txt", bypass_enabled_check: bool = False) -> None:
     """Low-level helper that builds and sends a MIME email (no internet check)."""
-    if not bypass_enabled_check and db.get_state("email_enabled", "1") != "1":
+    if not bypass_enabled_check and get_email_mode() == "off":
         log.info("Email notifications disabled. Skipping email: %s", subject)
         return
 
-    if not getattr(config, "EMAIL_SENDER_ACCOUNT", None) or \
-       not getattr(config, "EMAIL_SENDER_PASSWORD", None):
-        log.warning("Email not sent: Missing SMTP credentials in config.py")
-        return
+    smtp = get_smtp_config()
+    sender = smtp["smtp_sender"]
+    password = smtp["smtp_password"]
+    recipient = smtp["smtp_recipient"]
+
+    if not sender or not password:
+        log.warning("Email not sent: Missing SMTP sender credentials — configure them in System Settings.")
+        raise ValueError("Missing sender email or app password")
+    if not recipient:
+        log.warning("Email not sent: Missing recipient email — configure it in System Settings.")
+        raise ValueError("Missing recipient email")
 
     msg = MIMEMultipart("mixed")
     msg["Subject"] = subject
-    msg["From"] = f"Aquarium Control <{config.EMAIL_SENDER_ACCOUNT}>"
-    msg["To"] = f"User <{getattr(config, 'EMAIL_RECIPIENT', '')}>"
+    msg["From"] = f"Aquarium Control <{sender}>"
+    msg["To"] = f"User <{recipient}>"
 
     # Attach plain + HTML as an "alternative" part
     alt = MIMEMultipart("alternative")
@@ -204,24 +273,36 @@ def _send_now(subject: str, body_plain: str, body_html: str, attachment_bytes: b
         part["Content-Disposition"] = f'attachment; filename="{attachment_name}"'
         msg.attach(part)
 
+    host = smtp["smtp_host"]
+    port = smtp["smtp_port"]
+    log.info("Sending email via %s:%s to %s: %s", host, port, recipient, subject)
+    server = None
     try:
-        log.info("Sending email: %s", subject)
-        with smtplib.SMTP_SSL(
-            getattr(config, "SMTP_HOST", "smtp.gmail.com"),
-            getattr(config, "SMTP_PORT", 465),
-        ) as server:
-            server.login(config.EMAIL_SENDER_ACCOUNT, config.EMAIL_SENDER_PASSWORD)
-            server.send_message(msg)
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=10)
+        else:
+            server = smtplib.SMTP(host, port, timeout=10)
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+        server.login(sender, password)
+        server.send_message(msg)
         log.info("Email sent successfully.")
     except Exception as exc:
         log.error("Failed to send email: %s", exc)
         raise
+    finally:
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                pass
 
 
 def _send(subject: str, body_plain: str, body_html: str, attachment_bytes: bytes | None = None,
           attachment_name: str = "logs.txt", bypass_enabled_check: bool = False) -> None:
     """Send an email, queuing it if internet is currently unavailable."""
-    if not bypass_enabled_check and db.get_state("email_enabled", "1") != "1":
+    if not bypass_enabled_check and get_email_mode() == "off":
         log.info("Email notifications disabled. Skipping queue/send for: %s", subject)
         return
 
@@ -517,7 +598,7 @@ def send_email_report(trigger: str, status_data: dict) -> None:
         f"Full logs are attached as logs.txt"
     )
 
-    subject = f"{getattr(config, 'EMAIL_SUBJECT', 'Aquarium Control')} – {trigger}"
+    subject = f"{get_smtp_config()['smtp_subject']} – {trigger}"
     _send(subject, plain, html, logs_text.encode("utf-8"), "logs.txt")
 
 
@@ -571,7 +652,7 @@ def send_offline_email() -> None:
         f"Please check the device and its network connection."
     )
 
-    subject = f"{getattr(config, 'EMAIL_SUBJECT', 'Aquarium Control')} – ESP32 Offline"
+    subject = f"{get_smtp_config()['smtp_subject']} – ESP32 Offline"
     _send(subject, plain, html)
 
 
@@ -619,7 +700,7 @@ def send_online_email() -> None:
         f"The ESP32 is back online and responding to health pings."
     )
 
-    subject = f"{getattr(config, 'EMAIL_SUBJECT', 'Aquarium Control')} – ESP32 Back Online"
+    subject = f"{get_smtp_config()['smtp_subject']} – ESP32 Back Online"
     _send(subject, plain, html)
 
 
@@ -627,14 +708,15 @@ def send_online_email() -> None:
 
 def send_test_email() -> tuple[bool, str]:
     """Send an immediate test email to verify SMTP credentials and delivery."""
-    sender = getattr(config, "EMAIL_SENDER_ACCOUNT", None)
-    pwd = getattr(config, "EMAIL_SENDER_PASSWORD", None)
-    recipient = getattr(config, "EMAIL_RECIPIENT", None)
+    smtp = get_smtp_config()
+    sender = smtp["smtp_sender"]
+    password = smtp["smtp_password"]
+    recipient = smtp["smtp_recipient"]
 
-    if not sender or not pwd:
-        return False, "Missing EMAIL_SENDER_ACCOUNT or EMAIL_SENDER_PASSWORD in config.py"
+    if not sender or not password:
+        return False, "Missing SMTP credentials: Enter Sender Email and App Password in the settings below and click Save."
     if not recipient:
-        return False, "Missing EMAIL_RECIPIENT in config.py"
+        return False, "Missing recipient: Enter Recipient Email in the settings below and click Save."
 
     now_str = _now_str()
     mode = get_email_mode()
@@ -700,11 +782,19 @@ def send_test_email() -> tuple[bool, str]:
         f"Recipient: {recipient}\n"
     )
 
-    subject = f"{getattr(config, 'EMAIL_SUBJECT', 'Aquarium Control')} – SMTP Test"
+    subject = f"{smtp['smtp_subject']} – SMTP Test"
     try:
         _send_now(subject, plain, html, bypass_enabled_check=True)
         return True, f"Test email sent successfully to {recipient}"
+    except smtplib.SMTPAuthenticationError:
+        return False, "SMTP Authentication Failed: Username and password not accepted. For Gmail, make sure you are using a 16-character App Password."
+    except smtplib.SMTPConnectError as exc:
+        return False, f"Could not connect to SMTP server ({smtp['smtp_host']}:{smtp['smtp_port']}): {exc}"
+    except (socket.timeout, TimeoutError):
+        return False, f"Connection timed out reaching SMTP server ({smtp['smtp_host']}:{smtp['smtp_port']}). Check internet or firewall."
+    except ValueError as exc:
+        return False, str(exc)
     except Exception as exc:
         log.error("Failed to send test email: %s", exc)
-        return False, str(exc)
+        return False, f"SMTP Error: {str(exc)}"
 

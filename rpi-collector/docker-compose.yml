@@ -12,6 +12,7 @@ services:
 
     volumes:
       - ./data:/data
+      - ./static:/app/static:ro
 
     environment:
       - PYTHONUNBUFFERED=1

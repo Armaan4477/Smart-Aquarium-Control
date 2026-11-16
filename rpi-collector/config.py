@@ -32,18 +32,19 @@ DB_PATH = "/data/aquarium.db"
 # ── Request timeout ────────────────────────────────────────────────────────
 REQUEST_TIMEOUT = 10   # seconds
 
-# ── Email configuration ────────────────────────────────────────────────────
-SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 465
-EMAIL_SENDER_ACCOUNT = "your-email@gmail.com"
-EMAIL_SENDER_PASSWORD = "your-app-specific-password"
-EMAIL_RECIPIENT = "recipient@gmail.com"
-EMAIL_SUBJECT = "Aquarium Control Logs"
-
-# Notification options:
-# "all"         — All emails: periodic status checks (every 90m), system errors, and offline/online alerts
-# "alerts_only" — Critical alerts only: system errors and offline/online alerts (no routine status checks)
-# "off"         — Disable all email notifications
-DEFAULT_EMAIL_MODE = "all"
+# ── Email ──────────────────────────────────────────────────────────────────
+# SMTP credentials and notification mode are stored persistently in the
+# database and managed entirely through the web UI (System Settings →
+# Email Notifications).  The values below are only used as a last-resort
+# fallback on the very first boot before anything has been saved to the DB.
+#
+# Notification mode options:
+#   "all"         — Periodic status checks (every 90 m) + error & offline alerts
+#   "alerts_only" — Error & offline alerts only (no routine status checks)
+#   "off"         — All email notifications disabled
+DEFAULT_EMAIL_MODE = "off"
+DEFAULT_SMTP_HOST  = "smtp.gmail.com"
+DEFAULT_SMTP_PORT  = 465
+DEFAULT_SMTP_SUBJECT = "Aquarium Control Logs"
 
 

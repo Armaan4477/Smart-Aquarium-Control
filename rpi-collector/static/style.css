@@ -517,6 +517,13 @@ main {
     transform: scale(0.98);
 }
 
+.glass-button.active {
+    background: rgba(56, 189, 248, 0.25);
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.3);
+}
+
 /* Toggle Switch / Settings */
 .setting-row {
     display: flex;

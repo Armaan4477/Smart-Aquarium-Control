@@ -20,17 +20,24 @@ const els = {
     logSearch: document.getElementById('log-search'),
     errorBanner: document.getElementById('system-error-banner'),
     errorText: document.getElementById('system-error-text'),
-    emailModeSelect: document.getElementById('email-mode-select'),
+    emailToggle: document.getElementById('email-toggle'),
     emailStatusBadge: document.getElementById('email-status-badge'),
-    emailCustomOption: document.getElementById('email-mode-custom-option'),
+    btnModeAll: document.getElementById('btn-mode-all'),
+    btnModeAlerts: document.getElementById('btn-mode-alerts'),
+    emailOptionsContainer: document.getElementById('email-options-container'),
     emailChkStatus: document.getElementById('email-chk-status'),
     emailChkErrors: document.getElementById('email-chk-errors'),
     emailChkOffline: document.getElementById('email-chk-offline'),
-    emailRecipientText: document.getElementById('email-recipient-text'),
     testEmailBtn: document.getElementById('test-email-btn'),
     testEmailText: document.getElementById('test-email-text'),
-    testEmailIcon: document.getElementById('test-email-icon'),
     testEmailMsg: document.getElementById('test-email-msg'),
+    saveSmtpBtn: document.getElementById('save-smtp-btn'),
+    smtpSender: document.getElementById('smtp-sender'),
+    smtpPassword: document.getElementById('smtp-password'),
+    smtpRecipient: document.getElementById('smtp-recipient'),
+    smtpHost: document.getElementById('smtp-host'),
+    smtpPort: document.getElementById('smtp-port'),
+    togglePasswordBtn: document.getElementById('toggle-password-btn'),
     maintHours: document.getElementById('maint-hours'),
     maintMinutes: document.getElementById('maint-minutes'),
     startMaintBtn: document.getElementById('start-maint-btn'),
@@ -39,6 +46,11 @@ const els = {
     maintUntilTime: document.getElementById('maintenance-until-time')
 };
 
+// ── Email notification state ───────────────────────────────────────────────
+// Guard flag prevents the programmatic .checked = ... assignment from
+// re-firing the 'change' event handler and causing recursive API calls.
+let _emailUpdating = false;
+
 // State
 let currentLogs = [];
 
@@ -46,228 +58,377 @@ let currentLogs = [];
 document.addEventListener('DOMContentLoaded', () => {
     initChart();
     fetchData();
-    
+
     // Event Listeners
     els.refreshBtn.addEventListener('click', forceFetchData);
     els.timeRange.addEventListener('change', fetchChartData);
     els.logSearch.addEventListener('input', renderLogs);
-    
-    // Email notification event listeners
-    if (els.emailModeSelect) {
-        els.emailModeSelect.addEventListener('change', onEmailModeChanged);
+
+    // Email notification event listeners — all guarded against re-entrancy
+    if (els.emailToggle) {
+        els.emailToggle.addEventListener('change', onEmailMasterToggleChanged);
+    }
+    if (els.btnModeAll) {
+        els.btnModeAll.addEventListener('click', () => onEmailPresetClicked('all'));
+    }
+    if (els.btnModeAlerts) {
+        els.btnModeAlerts.addEventListener('click', () => onEmailPresetClicked('alerts_only'));
     }
     if (els.emailChkStatus) {
-        els.emailChkStatus.addEventListener('change', onEmailCheckboxChanged);
+        els.emailChkStatus.addEventListener('change', onEmailCategoryToggleChanged);
     }
     if (els.emailChkErrors) {
-        els.emailChkErrors.addEventListener('change', onEmailCheckboxChanged);
+        els.emailChkErrors.addEventListener('change', onEmailCategoryToggleChanged);
     }
     if (els.emailChkOffline) {
-        els.emailChkOffline.addEventListener('change', onEmailCheckboxChanged);
+        els.emailChkOffline.addEventListener('change', onEmailCategoryToggleChanged);
     }
     if (els.testEmailBtn) {
         els.testEmailBtn.addEventListener('click', onTestEmailClicked);
+    }
+    if (els.saveSmtpBtn) {
+        els.saveSmtpBtn.addEventListener('click', onSaveSmtpClicked);
+    }
+    if (els.togglePasswordBtn) {
+        els.togglePasswordBtn.addEventListener('click', onTogglePasswordVisibility);
     }
 
     if (els.startMaintBtn) {
         els.startMaintBtn.addEventListener('click', startMaintenance);
         els.stopMaintBtn.addEventListener('click', stopMaintenance);
     }
-    
-    // Fetch email config
+
+    // Fetch email config from backend on load — always use server as source of truth
     fetchEmailConfig();
     updateMaintenanceStatus();
-    
+
     // Auto-refresh
     setInterval(fetchData, REFRESH_INTERVAL_MS);
-    
+
     // Initialize external links
     initializeLinks();
 });
 
-function updateEmailBadge(mode) {
-    if (!els.emailStatusBadge) return;
-    
-    const badges = {
-        'all': {
-            text: 'Active: All Emails',
-            bg: 'rgba(52, 211, 153, 0.15)',
-            color: 'var(--accent-green)',
-            border: '1px solid var(--accent-green)'
-        },
-        'alerts_only': {
-            text: 'Active: Alerts Only',
-            bg: 'rgba(251, 146, 60, 0.15)',
-            color: 'var(--accent-orange)',
-            border: '1px solid var(--accent-orange)'
-        },
-        'off': {
-            text: 'Disabled: No Emails',
-            bg: 'rgba(148, 163, 184, 0.15)',
-            color: 'var(--text-secondary)',
-            border: '1px solid rgba(255, 255, 255, 0.15)'
-        },
-        'custom': {
-            text: 'Active: Custom',
-            bg: 'rgba(56, 189, 248, 0.15)',
-            color: 'var(--accent-blue)',
-            border: '1px solid var(--accent-blue)'
+// ── Email UI helpers ───────────────────────────────────────────────────────
+
+/**
+ * Apply server-authoritative email config data to every UI element.
+ * This is the ONLY function that mutates checkbox/toggle/badge state.
+ * Uses _emailUpdating guard so programmatic .checked assignments
+ * do not re-fire change handlers and cause recursive API calls.
+ */
+function applyEmailConfig(data) {
+    _emailUpdating = true;
+    try {
+        const mode      = data.email_mode   || 'off';
+        const enabled   = !!data.email_enabled && mode !== 'off';
+
+        // ── Status badge ──
+        if (els.emailStatusBadge) {
+            const BADGES = {
+                all:         { text: 'Active: All Emails',          bg: 'rgba(52,211,153,0.15)',  color: 'var(--accent-green)',  border: '1px solid var(--accent-green)' },
+                alerts_only: { text: 'Active: Alerts Only',         bg: 'rgba(251,146,60,0.15)',  color: 'var(--accent-orange)', border: '1px solid var(--accent-orange)' },
+                off:         { text: 'Disabled: Notifications Off', bg: 'rgba(148,163,184,0.15)', color: 'var(--text-secondary)', border: '1px solid rgba(255,255,255,0.15)' },
+                custom:      { text: 'Active: Custom',              bg: 'rgba(56,189,248,0.15)',  color: 'var(--accent-blue)',   border: '1px solid var(--accent-blue)' },
+            };
+            const b = BADGES[mode] || BADGES[enabled ? 'all' : 'off'];
+            els.emailStatusBadge.textContent    = b.text;
+            els.emailStatusBadge.style.background = b.bg;
+            els.emailStatusBadge.style.color      = b.color;
+            els.emailStatusBadge.style.border     = b.border;
         }
-    };
 
-    const b = badges[mode] || badges['all'];
-    els.emailStatusBadge.textContent = b.text;
-    els.emailStatusBadge.style.background = b.bg;
-    els.emailStatusBadge.style.color = b.color;
-    els.emailStatusBadge.style.border = b.border;
+        // ── Master toggle ──
+        if (els.emailToggle) {
+            els.emailToggle.checked = enabled;
+        }
 
-    // Dim checkboxes when mode is completely off
-    const container = document.getElementById('granular-email-options');
-    if (container) {
-        container.style.opacity = (mode === 'off') ? '0.45' : '1.0';
-        container.style.pointerEvents = (mode === 'off') ? 'none' : 'auto';
+        // ── Preset buttons ──
+        if (els.btnModeAll)    els.btnModeAll.classList.toggle('active',    enabled && mode === 'all');
+        if (els.btnModeAlerts) els.btnModeAlerts.classList.toggle('active', enabled && mode === 'alerts_only');
+
+        // ── Per-category checkboxes ──
+        // Always reflect the exact prefs the backend returned.
+        if (els.emailChkStatus)  els.emailChkStatus.checked  = !!data.include_status_check;
+        if (els.emailChkErrors)  els.emailChkErrors.checked   = !!data.include_errors;
+        if (els.emailChkOffline) els.emailChkOffline.checked  = !!data.include_offline;
+
+    } finally {
+        _emailUpdating = false;
     }
 }
 
+/**
+ * Fetch the full email config from the backend and apply it to the UI.
+ * Always use this after any action so the UI reflects persisted state.
+ */
 async function fetchEmailConfig() {
     try {
         const res = await fetch('/api/email_config');
         if (!res.ok) throw new Error('Failed to fetch email config');
         const data = await res.json();
-        
-        if (els.emailModeSelect) {
-            if (data.email_mode === 'custom' && els.emailCustomOption) {
-                els.emailCustomOption.style.display = 'block';
-            }
-            els.emailModeSelect.value = data.email_mode;
+
+        // SMTP fields (never overwrite empty with blank)
+        if (els.smtpSender)    els.smtpSender.value    = data.smtp_sender    || '';
+        if (els.smtpRecipient) els.smtpRecipient.value = data.smtp_recipient || '';
+        if (els.smtpHost)      els.smtpHost.value      = data.smtp_host      || 'smtp.gmail.com';
+        if (els.smtpPort)      els.smtpPort.value      = data.smtp_port      || 465;
+        if (els.smtpPassword) {
+            els.smtpPassword.placeholder = data.has_password
+                ? 'Password saved in database (leave blank to keep)'
+                : 'Google App Password (16 chars)';
         }
 
-        if (els.emailChkStatus) els.emailChkStatus.checked = !!data.include_status_check;
-        if (els.emailChkErrors) els.emailChkErrors.checked = !!data.include_errors;
-        if (els.emailChkOffline) els.emailChkOffline.checked = !!data.include_offline;
-
-        if (els.emailRecipientText && data.recipient) {
-            els.emailRecipientText.textContent = data.recipient;
-        }
-
-        updateEmailBadge(data.email_mode);
+        applyEmailConfig(data);
     } catch (e) {
-        console.error("Could not fetch email config:", e);
+        console.error('Could not fetch email config:', e);
     }
 }
 
-async function onEmailModeChanged(e) {
-    const newMode = e.target.value;
-    
-    // Pre-update checkboxes for snappy feel
-    if (newMode === 'all') {
-        if (els.emailChkStatus) els.emailChkStatus.checked = true;
-        if (els.emailChkErrors) els.emailChkErrors.checked = true;
-        if (els.emailChkOffline) els.emailChkOffline.checked = true;
-    } else if (newMode === 'alerts_only') {
-        if (els.emailChkStatus) els.emailChkStatus.checked = false;
-        if (els.emailChkErrors) els.emailChkErrors.checked = true;
-        if (els.emailChkOffline) els.emailChkOffline.checked = true;
-    } else if (newMode === 'off') {
-        if (els.emailChkStatus) els.emailChkStatus.checked = false;
-        if (els.emailChkErrors) els.emailChkErrors.checked = false;
-        if (els.emailChkOffline) els.emailChkOffline.checked = false;
+/**
+ * POST a payload to /api/email_config and apply the returned state.
+ * Always sends include_* alongside email_mode so the backend has
+ * unambiguous instructions — no double-write conflicts.
+ */
+async function _saveEmailConfig(payload) {
+    const res = await fetch('/api/email_config', {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify(payload),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.message || `HTTP ${res.status}`);
     }
-    
-    updateEmailBadge(newMode);
+    return res.json();
+}
 
-    try {
-        const res = await fetch('/api/email_config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email_mode: newMode })
-        });
-        if (!res.ok) throw new Error('Failed to update email mode');
-        const data = await res.json();
-        updateEmailBadge(data.email_mode);
-        if (data.email_mode !== 'custom' && els.emailCustomOption) {
-            els.emailCustomOption.style.display = 'none';
+// ── Email event handlers ───────────────────────────────────────────────────
+
+async function onEmailMasterToggleChanged() {
+    // Ignore programmatic changes triggered by applyEmailConfig()
+    if (_emailUpdating) return;
+
+    const wantEnabled = !!(els.emailToggle && els.emailToggle.checked);
+
+    if (!wantEnabled) {
+        // User explicitly turned email off — disable everything
+        try {
+            const data = await _saveEmailConfig({
+                email_mode:           'off',
+                email_enabled:        false,
+                include_status_check: false,
+                include_errors:       false,
+                include_offline:      false,
+            });
+            applyEmailConfig(data);
+        } catch (error) {
+            console.error('Error disabling emails:', error);
+            showEmailMessage('Failed to disable email notifications: ' + error.message, false);
+            await fetchEmailConfig(); // restore UI to actual server state
         }
+        return;
+    }
+
+    // User turned email ON — read current category checkbox states
+    let statusVal  = !!(els.emailChkStatus  && els.emailChkStatus.checked);
+    let errorsVal  = !!(els.emailChkErrors  && els.emailChkErrors.checked);
+    let offlineVal = !!(els.emailChkOffline && els.emailChkOffline.checked);
+
+    // If every category is off, default to "all" so enabling the master
+    // toggle always results in a useful configuration
+    if (!statusVal && !errorsVal && !offlineVal) {
+        statusVal = errorsVal = offlineVal = true;
+    }
+
+    const resolvedMode = _resolveMode(statusVal, errorsVal, offlineVal);
+
+    try {
+        const data = await _saveEmailConfig({
+            email_mode:           resolvedMode,
+            email_enabled:        true,
+            include_status_check: statusVal,
+            include_errors:       errorsVal,
+            include_offline:      offlineVal,
+        });
+        applyEmailConfig(data);
     } catch (error) {
-        console.error("Error updating email mode:", error);
-        alert("Failed to update email mode.");
-        fetchEmailConfig();
+        console.error('Error enabling emails:', error);
+        showEmailMessage('Failed to update email settings: ' + error.message, false);
+        await fetchEmailConfig();
     }
 }
 
-async function onEmailCheckboxChanged() {
-    const statusVal = els.emailChkStatus ? els.emailChkStatus.checked : false;
-    const errorsVal = els.emailChkErrors ? els.emailChkErrors.checked : false;
-    const offlineVal = els.emailChkOffline ? els.emailChkOffline.checked : false;
+async function onEmailPresetClicked(targetMode) {
+    if (_emailUpdating) return;
+
+    // Determine the canonical pref flags for the chosen preset
+    const statusVal  = (targetMode === 'all');
+    const errorsVal  = true;   // both presets enable error alerts
+    const offlineVal = true;   // both presets enable offline alerts
+
+    try {
+        const data = await _saveEmailConfig({
+            email_mode:           targetMode,
+            email_enabled:        true,
+            include_status_check: statusVal,
+            include_errors:       errorsVal,
+            include_offline:      offlineVal,
+        });
+        applyEmailConfig(data);
+    } catch (error) {
+        console.error('Error setting email preset:', error);
+        showEmailMessage('Failed to update notification mode: ' + error.message, false);
+        await fetchEmailConfig();
+    }
+}
+
+async function onEmailCategoryToggleChanged() {
+    if (_emailUpdating) return;
+
+    const statusVal  = !!(els.emailChkStatus  && els.emailChkStatus.checked);
+    const errorsVal  = !!(els.emailChkErrors  && els.emailChkErrors.checked);
+    const offlineVal = !!(els.emailChkOffline && els.emailChkOffline.checked);
+
+    // All off → turn email off entirely
+    const allOff    = !statusVal && !errorsVal && !offlineVal;
+    const resolvedMode = allOff ? 'off' : _resolveMode(statusVal, errorsVal, offlineVal);
+
+    try {
+        const data = await _saveEmailConfig({
+            email_mode:           resolvedMode,
+            email_enabled:        !allOff,
+            include_status_check: statusVal,
+            include_errors:       errorsVal,
+            include_offline:      offlineVal,
+        });
+        applyEmailConfig(data);
+    } catch (error) {
+        console.error('Error updating email preferences:', error);
+        showEmailMessage('Failed to update preferences: ' + error.message, false);
+        await fetchEmailConfig();
+    }
+}
+
+/** Derive the named mode from three boolean pref flags. */
+function _resolveMode(status, errors, offline) {
+    if (status && errors && offline)   return 'all';
+    if (!status && errors && offline)  return 'alerts_only';
+    return 'custom';
+}
+
+async function onSaveSmtpClicked() {
+    if (!els.saveSmtpBtn) return;
+    const originalText = els.saveSmtpBtn.textContent;
+    els.saveSmtpBtn.textContent = "Saving...";
+    els.saveSmtpBtn.disabled = true;
+
+    const payload = {
+        smtp_sender: (els.smtpSender ? els.smtpSender.value.trim() : ""),
+        smtp_recipient: (els.smtpRecipient ? els.smtpRecipient.value.trim() : ""),
+        smtp_host: (els.smtpHost ? els.smtpHost.value.trim() : "smtp.gmail.com"),
+        smtp_port: (els.smtpPort ? parseInt(els.smtpPort.value) || 465 : 465)
+    };
+
+    if (els.smtpPassword && els.smtpPassword.value.trim()) {
+        payload.smtp_password = els.smtpPassword.value.trim();
+    }
 
     try {
         const res = await fetch('/api/email_config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                include_status_check: statusVal,
-                include_errors: errorsVal,
-                include_offline: offlineVal
-            })
+            body: JSON.stringify(payload)
         });
-        if (!res.ok) throw new Error('Failed to update email preferences');
         const data = await res.json();
-
-        if (els.emailModeSelect) {
-            if (data.email_mode === 'custom') {
-                if (els.emailCustomOption) els.emailCustomOption.style.display = 'block';
-                els.emailModeSelect.value = 'custom';
-            } else {
-                if (els.emailCustomOption) els.emailCustomOption.style.display = 'none';
-                els.emailModeSelect.value = data.email_mode;
+        if (res.ok) {
+            showEmailMessage("Email and SMTP settings saved successfully to database.", true);
+            if (els.smtpPassword && payload.smtp_password) {
+                els.smtpPassword.value = '';
+                els.smtpPassword.placeholder = 'Password saved in database (leave blank to keep)';
             }
+        } else {
+            showEmailMessage("Failed to save email settings: " + (data.message || "Unknown error"), false);
         }
-        updateEmailBadge(data.email_mode);
-    } catch (error) {
-        console.error("Error updating email preferences:", error);
-        alert("Failed to update notification preferences.");
-        fetchEmailConfig();
+    } catch (err) {
+        showEmailMessage("Network error saving email settings: " + (err.message || err), false);
+    } finally {
+        els.saveSmtpBtn.textContent = originalText;
+        els.saveSmtpBtn.disabled = false;
     }
 }
 
 async function onTestEmailClicked() {
     if (!els.testEmailBtn) return;
-    
+
+    // Auto-save current typed credentials if present before testing
+    if (els.smtpSender && els.smtpRecipient) {
+        const payload = {
+            smtp_sender: els.smtpSender.value.trim(),
+            smtp_recipient: els.smtpRecipient.value.trim(),
+            smtp_host: (els.smtpHost ? els.smtpHost.value.trim() : "smtp.gmail.com"),
+            smtp_port: (els.smtpPort ? parseInt(els.smtpPort.value) || 465 : 465)
+        };
+        if (els.smtpPassword && els.smtpPassword.value.trim()) {
+            payload.smtp_password = els.smtpPassword.value.trim();
+        }
+        if (payload.smtp_sender || payload.smtp_recipient) {
+            await fetch('/api/email_config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            }).catch(() => {});
+        }
+    }
+
     els.testEmailBtn.disabled = true;
     if (els.testEmailText) els.testEmailText.textContent = "Sending Test Email...";
-    if (els.testEmailIcon) els.testEmailIcon.textContent = "⏳";
-    if (els.testEmailMsg) els.testEmailMsg.style.display = "none";
+    showEmailMessage("Attempting to connect to SMTP server and send test message...", null);
 
     try {
         const res = await fetch('/api/email_test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' }
         });
-        const data = await res.json();
-        
-        if (els.testEmailMsg) {
-            els.testEmailMsg.style.display = "block";
-            if (res.ok) {
-                els.testEmailMsg.style.color = "var(--accent-green)";
-                els.testEmailMsg.textContent = "✓ " + (data.message || "Test email dispatched successfully! Check your inbox.");
-            } else {
-                els.testEmailMsg.style.color = "var(--accent-red)";
-                els.testEmailMsg.textContent = "✗ " + (data.message || "Failed to dispatch test email.");
-            }
-            setTimeout(() => {
-                if (els.testEmailMsg) els.testEmailMsg.style.display = "none";
-            }, 7000);
+        const data = await res.json().catch(() => ({ message: "Server returned non-JSON response." }));
+
+        if (res.ok && data.success !== false) {
+            showEmailMessage(data.message || "Test email dispatched successfully! Check your inbox.", true);
+        } else {
+            showEmailMessage(data.message || "Failed to dispatch test email.", false);
         }
     } catch (err) {
-        if (els.testEmailMsg) {
-            els.testEmailMsg.style.display = "block";
-            els.testEmailMsg.style.color = "var(--accent-red)";
-            els.testEmailMsg.textContent = "✗ Network error testing email.";
-        }
+        showEmailMessage("Network connection error: " + (err.message || err), false);
     } finally {
         els.testEmailBtn.disabled = false;
         if (els.testEmailText) els.testEmailText.textContent = "Send Test Email";
-        if (els.testEmailIcon) els.testEmailIcon.textContent = "📧";
+    }
+}
+
+function showEmailMessage(msg, isSuccess) {
+    if (!els.testEmailMsg) return;
+    els.testEmailMsg.style.display = "block";
+    if (isSuccess === true) {
+        els.testEmailMsg.style.color = "var(--accent-green)";
+        els.testEmailMsg.style.borderColor = "var(--accent-green)";
+    } else if (isSuccess === false) {
+        els.testEmailMsg.style.color = "var(--accent-red)";
+        els.testEmailMsg.style.borderColor = "rgba(239, 68, 68, 0.4)";
+    } else {
+        els.testEmailMsg.style.color = "var(--accent-blue)";
+        els.testEmailMsg.style.borderColor = "rgba(56, 189, 248, 0.4)";
+    }
+    els.testEmailMsg.textContent = msg;
+}
+
+function onTogglePasswordVisibility() {
+    if (!els.smtpPassword || !els.togglePasswordBtn) return;
+    if (els.smtpPassword.type === "password") {
+        els.smtpPassword.type = "text";
+        els.togglePasswordBtn.textContent = "Hide";
+    } else {
+        els.smtpPassword.type = "password";
+        els.togglePasswordBtn.textContent = "Show";
     }
 }
 

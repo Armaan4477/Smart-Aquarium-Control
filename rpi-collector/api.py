@@ -159,34 +159,71 @@ def get_email_config():
     """Return email notification configuration."""
     mode = mailer.get_email_mode()
     prefs = mailer.get_email_preferences()
+    smtp = mailer.get_smtp_config()
     return jsonify({
+        "status": "ok",
         "email_enabled": mode != "off",
         "email_mode": mode,
         "include_status_check": prefs["status_checks"],
         "include_errors": prefs["errors"],
         "include_offline": prefs["offline"],
-        "recipient": getattr(config, "EMAIL_RECIPIENT", ""),
-        "sender": getattr(config, "EMAIL_SENDER_ACCOUNT", ""),
+        "smtp_host": smtp["smtp_host"],
+        "smtp_port": smtp["smtp_port"],
+        "smtp_sender": smtp["smtp_sender"],
+        "smtp_recipient": smtp["smtp_recipient"],
+        "smtp_subject": smtp["smtp_subject"],
+        "has_password": bool(smtp["smtp_password"]),
+        "recipient": smtp["smtp_recipient"],
+        "sender": smtp["smtp_sender"],
     })
 
 @app.post("/api/email_config")
 def set_email_config():
-    """Update email notification configuration."""
+    """Update email notification and SMTP configuration."""
     data = request.json or {}
-    if "email_mode" in data:
-        mailer.set_email_mode(data["email_mode"])
-    elif "email_enabled" in data:
-        mailer.set_email_mode("all" if data["email_enabled"] else "off")
 
-    if any(k in data for k in ("include_status_check", "include_errors", "include_offline")):
+    # 1. Update SMTP configuration if provided
+    if any(k in data for k in ("smtp_host", "smtp_port", "smtp_sender", "smtp_password", "smtp_recipient", "smtp_subject")):
+        mailer.set_smtp_config(
+            smtp_host=data.get("smtp_host"),
+            smtp_port=data.get("smtp_port"),
+            smtp_sender=data.get("smtp_sender"),
+            smtp_password=data.get("smtp_password"),
+            smtp_recipient=data.get("smtp_recipient"),
+            smtp_subject=data.get("smtp_subject"),
+        )
+
+    # 2. Determine the notification state from the request.
+    #
+    #    Priority order (most-specific wins):
+    #      a) If per-category prefs are present, derive mode from them —
+    #         this is the canonical path used by the redesigned frontend.
+    #      b) Otherwise, if an explicit email_mode string is provided, use it.
+    #      c) Otherwise, if only the legacy email_enabled boolean is present,
+    #         map it to 'all' or 'off'.
+    #
+    #    This avoids the previous double-write bug where set_email_mode() ran
+    #    first (overwriting prefs with mode defaults), then set_email_preferences()
+    #    ran and overwrote them again — causing a race when both were sent together.
+
+    has_prefs = any(k in data for k in ("include_status_check", "include_errors", "include_offline"))
+
+    if has_prefs:
+        # Let set_email_preferences() be the single writer; it derives and
+        # stores the correct mode from the actual pref values.
         mailer.set_email_preferences(
             status_checks=data.get("include_status_check"),
             errors=data.get("include_errors"),
             offline=data.get("include_offline"),
         )
+    elif "email_mode" in data:
+        mailer.set_email_mode(data["email_mode"])
+    elif "email_enabled" in data:
+        mailer.set_email_mode("all" if data["email_enabled"] else "off")
 
     mode = mailer.get_email_mode()
     prefs = mailer.get_email_preferences()
+    smtp = mailer.get_smtp_config()
     return jsonify({
         "status": "ok",
         "email_mode": mode,
@@ -194,16 +231,25 @@ def set_email_config():
         "include_status_check": prefs["status_checks"],
         "include_errors": prefs["errors"],
         "include_offline": prefs["offline"],
+        "smtp_host": smtp["smtp_host"],
+        "smtp_port": smtp["smtp_port"],
+        "smtp_sender": smtp["smtp_sender"],
+        "smtp_recipient": smtp["smtp_recipient"],
+        "smtp_subject": smtp["smtp_subject"],
+        "has_password": bool(smtp["smtp_password"]),
+        "recipient": smtp["smtp_recipient"],
+        "sender": smtp["smtp_sender"],
     })
 
 @app.post("/api/email_test")
 def test_email():
     """Send a test email notification to verify SMTP delivery."""
     success, msg = mailer.send_test_email()
-    if success:
-        return jsonify({"status": "ok", "message": msg})
-    else:
-        return jsonify({"status": "error", "message": msg}), 500
+    return jsonify({
+        "status": "ok" if success else "error",
+        "success": success,
+        "message": msg
+    }), (200 if success else 400)
 
 
 @app.get("/api/maintenance")
