@@ -3,12 +3,10 @@
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
 #include <WiFiUdp.h>
-#include <vector>
 #include <ArduinoJson.h>
 #include <EEPROM.h>
-#include <string>
-#include <Ticker.h>
 #include <esp_task_wdt.h>
+#include <esp_sntp.h>
 #include <TimeLib.h>
 #include <RTClib.h>
 #include <LittleFS.h>
@@ -28,8 +26,8 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.6.0"
-#define FIRMWARE_DATE "16/11/2026"
+#define FIRMWARE_VERSION "V20.7.0"
+#define FIRMWARE_DATE "20/11/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
@@ -63,8 +61,8 @@ const int errorLEDPin = 4;   // Status / Error NeoPixel
 #define ONE_WIRE_BUS 26      // DS18B20 Water Temperature
 #define EXTERNAL_DHT_PIN 27  // DHT22 Ambient Temperature / Humidity
 #define EXTERNAL_DHT_TYPE DHT22
-#define OLED_SDA 21  // I2C SDA (OLED & DS1307)
-#define OLED_SCL 22  // I2C SCL (OLED & DS1307)
+#define OLED_SDA 21          // I2C SDA (OLED & DS1307)
+#define OLED_SCL 22          // I2C SCL (OLED & DS1307)
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
@@ -82,14 +80,15 @@ const int daylightOffset_sec = 0;
 const char* fallbackNtpServer = "pool.ntp.org";
 
 // --- FreeRTOS Mutexes & Handles ---
-SemaphoreHandle_t stateMutex = NULL;     // Guards all shared state variables
+SemaphoreHandle_t stateMutex = NULL;     // Guards all sysState variables
 SemaphoreHandle_t i2cMutex = NULL;       // Guards Wire (OLED + DS1307 RTC)
 SemaphoreHandle_t sensorMutex = NULL;    // Guards 1-Wire & DHT sensor reads
 SemaphoreHandle_t logMutex = NULL;       // Guards static log ring buffer
 SemaphoreHandle_t littleFsMutex = NULL;  // Guards LittleFS file operations
+SemaphoreHandle_t configMutex = NULL;    // Guards schedules, temporarySchedules, allowedIPs
 
-TaskHandle_t networkTask = NULL;
-TaskHandle_t controlTask = NULL;
+TaskHandle_t sensorTaskHandle = NULL;
+TaskHandle_t controlTaskHandle = NULL;
 
 // --- Forward Declarations ---
 void updateOLED(bool forceRedraw = false);
@@ -97,10 +96,12 @@ void setNeoPixelColor(uint8_t r, uint8_t g, uint8_t b);
 void overrideLEDState();
 void broadcastRelayStates();
 void requestWsBroadcast();
+void requestOledUpdate();
 void storeLogEntry(const char* msg);
 void storeLogEntry(const String& msg);
 bool getRTCTime(struct tm* tm_info);
-void attemptTimeSync();
+void attemptTimeSyncNonBlocking();
+void syncFromRTC();
 void syncRelayHardware();
 void activateRelay(int relayNum, bool manual);
 void deactivateRelay(int relayNum, bool manual);
@@ -111,6 +112,8 @@ void checkoverride1();
 void checkoverride2();
 void sendEmailWithLogs(const char* trigger);
 bool checkAuthentication();
+void recoverI2CBus();
+void flushLogsToFs();
 
 // --- Hardware & Driver Objects ---
 Adafruit_SH1106G display = Adafruit_SH1106G(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
@@ -252,7 +255,7 @@ const int IP_ALLOWLIST_ADDR = NTP_CONFIG_ADDR + sizeof(NtpConfig) + 1;
 const int MAX_ALLOWED_IPS = 20;
 const int AUTO_REBOOT_CONFIG_ADDR = IP_ALLOWLIST_ADDR + 1 + (MAX_ALLOWED_IPS * sizeof(AllowedIP));
 
-// --- Global Config Instances ---
+// --- Global Config & Static Collections (Zero-Heap) ---
 WifiConfig wifiConfig;
 NtpConfig ntpConfig;
 AutoRebootConfig autoRebootConfig;
@@ -262,10 +265,17 @@ EmailConfig emailConfig = { 0xE2, false, "", "", "" };
 DockerConfig dockerConfig = { 0xD1, false };
 ThemeConfig themeConfig = { 0xDC, false };
 AuthConfig authConfig = { 0xA1, "Admin", "Admin" };
-std::vector<Schedule> schedules;
-std::vector<TemporarySchedule> temporarySchedules;
-std::vector<AllowedIP> allowedIPs;
-int tempScheduleIdCounter = 0;
+
+static Schedule schedules[MAX_SCHEDULES];
+static size_t scheduleCount = 0;
+
+static const int MAX_TEMP_SCHEDULES = 6;
+static TemporarySchedule temporarySchedules[MAX_TEMP_SCHEDULES];
+static size_t tempScheduleCount = 0;
+static int tempScheduleIdCounter = 0;
+
+static AllowedIP allowedIPs[MAX_ALLOWED_IPS];
+static size_t allowedIPCount = 0;
 
 // --- Fallback Credentials ---
 const char* fallbackApSsid = "ESP32_Aquarium";
@@ -300,6 +310,7 @@ struct SystemState {
   bool spiffsInitialized = false;
   bool isApActive = false;
   bool pendingScheduledUpdate = false;
+  bool otaInProgress = false;
 };
 static SystemState sysState;
 
@@ -317,6 +328,9 @@ static LightStrobe lightStrobe;
 static volatile bool wsBroadcastPending = false;
 static volatile bool oledUpdatePending = false;
 static volatile bool emailInProgress = false;
+static volatile bool emailRequestPending = false;
+static char pendingEmailTrigger[48] = "";
+
 static int lastRebootCheckDay = -1;
 static unsigned long last90MinCheck = 0;
 const unsigned long CHECK_90MIN_INTERVAL = 5400;  // 90 min in seconds
@@ -331,9 +345,8 @@ static unsigned long switch2PressStartTime = 0;
 static bool switch1LastState = false;
 static bool switch2LastState = false;
 
-// Sensor reading state
-enum Ds18b20State { DS_IDLE,
-                    DS_WAITING };
+// Sensor reading state (Non-blocking)
+enum Ds18b20State { DS_IDLE, DS_WAITING };
 static Ds18b20State dsState = DS_IDLE;
 static unsigned long dsRequestTime = 0;
 static unsigned long lastTempPoll = 0;
@@ -348,21 +361,44 @@ static unsigned long lastWifiConnectAttempt = 0;
 const unsigned long WIFI_RECONNECT_INTERVAL = 30000;
 static unsigned long lastNtpRetry = 0;
 const unsigned long NTP_RETRY_INTERVAL = 30000;
+static unsigned long lastRtcSyncCheck = 0;
+const unsigned long RTC_SYNC_INTERVAL = 3600000; // Hourly RTC drift check
 static unsigned long apShutdownTime = 0;
 static bool pendingApShutdown = false;
+
+// Task forward declarations
+void sensorAndBackgroundLoop(void* parameter);
+void mainControlLoop(void* parameter);
 
 // --- Watchdog Helper ---
 inline void resetWatchdog() {
   esp_task_wdt_reset();
 }
 
-// --- Thread-Safe Event Broadcast Request ---
+// --- Thread-Safe Event Flags ---
 void requestWsBroadcast() {
   wsBroadcastPending = true;
 }
 
 void requestOledUpdate() {
   oledUpdatePending = true;
+}
+
+// --- I2C Bus Recovery ---
+void recoverI2CBus() {
+  Wire.end();
+  pinMode(OLED_SDA, INPUT_PULLUP);
+  pinMode(OLED_SCL, OUTPUT);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(OLED_SCL, LOW);
+    delayMicroseconds(5);
+    digitalWrite(OLED_SCL, HIGH);
+    delayMicroseconds(5);
+  }
+  pinMode(OLED_SDA, INPUT);
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setTimeOut(50);
+  Wire.setClock(400000);  // 400 kHz Fast Mode
 }
 
 // --- NeoPixel Control ---
@@ -372,8 +408,8 @@ void setNeoPixelColor(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 void overrideLEDState() {
-  uint16_t errors;
-  bool ov1, ov2;
+  uint16_t errors = 0;
+  bool ov1 = false, ov2 = false;
 
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
     errors = sysState.activeErrors;
@@ -390,9 +426,9 @@ void overrideLEDState() {
     } else if (errors & ERR_RTC) {
       setNeoPixelColor(128, 0, 128);  // Purple: RTC
     } else if ((errors & ERR_TEMP_INT) || (errors & ERR_TEMP_EXT)) {
-      setNeoPixelColor(255, 0, 0);  // Red: Sensor
+      setNeoPixelColor(255, 0, 0);    // Red: Sensor
     } else if (errors & ERR_NTP) {
-      setNeoPixelColor(0, 0, 255);  // Blue: NTP
+      setNeoPixelColor(0, 0, 255);    // Blue: NTP
     } else {
       setNeoPixelColor(255, 255, 255);  // White: General
     }
@@ -411,10 +447,12 @@ bool getRTCTime(struct tm* tm_info) {
     xSemaphoreGive(stateMutex);
   }
   if (!valid) return false;
-  return getLocalTime(tm_info, 0);  // Non-blocking
+  time_t now = time(NULL);
+  if (now < 1700000000) return false;  // Sanity check year > 2023
+  return (localtime_r(&now, tm_info) != NULL);
 }
 
-// --- In-Memory Log Ring Buffer Implementation ---
+// --- In-Memory Log Ring Buffer Implementation (Zero-Heap) ---
 void storeLogEntry(const char* msg) {
   if (!msg || strlen(msg) == 0) return;
 
@@ -450,7 +488,14 @@ void storeLogEntry(const String& msg) {
 
 // Load logs from LittleFS once during boot
 void loadLogsFromFs() {
-  if (!sysState.spiffsInitialized) return;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (!sysState.spiffsInitialized) {
+      xSemaphoreGive(stateMutex);
+      return;
+    }
+    xSemaphoreGive(stateMutex);
+  }
+
   if (xSemaphoreTake(littleFsMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return;
 
   File file = LittleFS.open("/logs.json", "r");
@@ -486,9 +531,14 @@ void loadLogsFromFs() {
   }
 }
 
-// Flush logs to LittleFS cleanly without JSON deserialization
+// Flush logs to LittleFS cleanly with minimal flash lock
 void flushLogsToFs() {
-  if (!sysState.spiffsInitialized || !logsDirty) return;
+  bool canFlush = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    canFlush = sysState.spiffsInitialized && !sysState.otaInProgress;
+    xSemaphoreGive(stateMutex);
+  }
+  if (!canFlush || !logsDirty) return;
 
   if (xSemaphoreTake(littleFsMutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
   if (xSemaphoreTake(logMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
@@ -505,7 +555,6 @@ void flushLogsToFs() {
       const StaticLogEntry& e = logRingBuffer[idx];
       if (i > 0) file.print(",");
       file.printf("{\"id\":%u,\"timestamp\":\"%s\",\"message\":\"", e.id, e.timestamp);
-      // Escape JSON message characters
       for (const char* p = e.message; *p; p++) {
         if (*p == '"') file.print("\\\"");
         else if (*p == '\\') file.print("\\\\");
@@ -541,31 +590,34 @@ void streamLogsJson(WebServer& srv) {
   for (size_t i = 0; i < logCount; i++) {
     size_t idx = (start + i) % MAX_LOG_ENTRIES;
     const StaticLogEntry& e = logRingBuffer[idx];
-    int len = snprintf(chunk, sizeof(chunk), "%s{\"id\":%u,\"timestamp\":\"%s\",\"message\":\"",
-                       (i > 0) ? "," : "", e.id, e.timestamp);
+    snprintf(chunk, sizeof(chunk), "%s{\"id\":%u,\"timestamp\":\"%s\",\"message\":\"",
+             (i > 0) ? "," : "", e.id, e.timestamp);
     srv.sendContent(chunk);
 
-    // Stream message with basic escaping
-    String escMsg;
-    escMsg.reserve(strlen(e.message) + 8);
-    for (const char* p = e.message; *p; p++) {
-      if (*p == '"') escMsg += "\\\"";
-      else if (*p == '\\') escMsg += "\\\\";
-      else if (*p == '\n') escMsg += "\\n";
-      else if (*p == '\r') continue;
-      else escMsg += *p;
+    char escBuf[MAX_LOG_MSG_LEN * 2 + 8];
+    size_t outIdx = 0;
+    for (const char* p = e.message; *p && outIdx < sizeof(escBuf) - 4; p++) {
+      if (*p == '"') { escBuf[outIdx++] = '\\'; escBuf[outIdx++] = '"'; }
+      else if (*p == '\\') { escBuf[outIdx++] = '\\'; escBuf[outIdx++] = '\\'; }
+      else if (*p == '\n') { escBuf[outIdx++] = '\\'; escBuf[outIdx++] = 'n'; }
+      else if (*p == '\r') { continue; }
+      else { escBuf[outIdx++] = *p; }
     }
-    escMsg += "\"}";
-    srv.sendContent(escMsg);
+    escBuf[outIdx++] = '"';
+    escBuf[outIdx++] = '}';
+    escBuf[outIdx] = '\0';
+    srv.sendContent(escBuf);
   }
 
   srv.sendContent("]}");
+  srv.sendContent(""); // Cleanly terminates chunked transfer
   xSemaphoreGive(logMutex);
 }
 
 // --- Relay Hardware Synchronization (Physical Switch Priority Guaranteed) ---
 void syncRelayHardware() {
-  bool ov1, ov2, feed, r1, r2, r3, r4;
+  bool ov1 = false, ov2 = false, feed = false;
+  bool r1 = false, r2 = false, r3 = false, r4 = false;
 
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
@@ -582,8 +634,8 @@ void syncRelayHardware() {
 
   // Switch 1 Priority: Force Wavemaker & Air Pump ON immediately
   if (ov1) {
-    digitalWrite(relay1, LOW);  // ON
-    digitalWrite(relay3, LOW);  // ON
+    digitalWrite(relay1, LOW);  // Active LOW = ON
+    digitalWrite(relay3, LOW);  // Active LOW = ON
   } else if (feed) {
     // Paused during feeding mode when switch 1 is not overriding
     digitalWrite(relay1, HIGH);  // OFF
@@ -607,7 +659,7 @@ void syncRelayHardware() {
 
 // --- Relay Control ---
 void activateRelay(int relayNum, bool manual) {
-  bool ov1, ov2;
+  bool ov1 = false, ov2 = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     ov2 = sysState.overrideRelay2;
@@ -660,7 +712,7 @@ void activateRelay(int relayNum, bool manual) {
 }
 
 void deactivateRelay(int relayNum, bool manual) {
-  bool ov1, ov2;
+  bool ov1 = false, ov2 = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     ov2 = sysState.overrideRelay2;
@@ -795,7 +847,7 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
   }
 }
 
-// --- OLED Display Rendering (Thread-Safe with Dirty Tracking) ---
+// --- OLED Display Rendering (Core 1 Only, Thread-Safe with Dirty Tracking) ---
 void updateOLED(bool forceRedraw) {
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -813,11 +865,18 @@ void updateOLED(bool forceRedraw) {
   static bool lastRenderedOledState = false;
   static bool lastRenderedBlink = false;
 
-  bool stateChanged = forceRedraw || (s.oledPhysicalState != lastRenderedOledState) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (fabs(s.externalHumidity - lastRenderedHum) >= 0.5f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
+  bool stateChanged = forceRedraw ||
+                      (s.oledPhysicalState != lastRenderedOledState) ||
+                      (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) ||
+                      (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) ||
+                      (fabs(s.externalHumidity - lastRenderedHum) >= 0.5f) ||
+                      (s.activeErrors != lastRenderedActiveErr) ||
+                      (s.acknowledgedErrors != lastRenderedAckErr) ||
+                      (s.oledBlinkState != lastRenderedBlink);
 
   if (!stateChanged) return;
 
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
 
   if (!s.oledPhysicalState) {
     if (lastRenderedOledState) {
@@ -905,18 +964,20 @@ void updateOLED(bool forceRedraw) {
 
 void applyOledSchedule() {
   bool timeSync = false;
+  bool curOledState = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
     timeSync = sysState.validTimeSync;
+    curOledState = sysState.oledPhysicalState;
     xSemaphoreGive(stateMutex);
   }
 
   if (!timeSync) {
-    if (sysState.oledPhysicalState) {
+    if (curOledState) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         sysState.oledPhysicalState = false;
         xSemaphoreGive(stateMutex);
       }
-      updateOLED(true);
+      requestOledUpdate();
     }
     return;
   }
@@ -947,30 +1008,36 @@ void applyOledSchedule() {
       break;
   }
 
-  if (newState != sysState.oledPhysicalState) {
+  if (newState != curOledState) {
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       sysState.oledPhysicalState = newState;
       xSemaphoreGive(stateMutex);
     }
-    updateOLED(true);
+    requestOledUpdate();
   }
 }
 
-// --- Time Synchronization ---
-void attemptTimeSync() {
+// --- Non-Blocking Time Synchronization ---
+void attemptTimeSyncNonBlocking() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Initialize or reconfigure SNTP in background
   configTime(gmtOffset_sec, daylightOffset_sec, ntpConfig.server);
 
   struct tm timeinfo;
-  bool synced = getLocalTime(&timeinfo, 10000);
+  // Non-blocking check (50ms timeout)
+  bool synced = getLocalTime(&timeinfo, 50);
 
-  if (synced) {
+  if (synced && timeinfo.tm_year >= 123) { // Year >= 2023
     bool wasSynced = false;
+    bool rtcAvail = false;
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       wasSynced = sysState.validTimeSync;
       sysState.validTimeSync = true;
       sysState.validDateSync = true;
       sysState.activeErrors &= ~ERR_NTP;
       sysState.acknowledgedErrors &= ~ERR_NTP;
+      rtcAvail = sysState.rtcAvailable;
       xSemaphoreGive(stateMutex);
     }
 
@@ -979,8 +1046,8 @@ void attemptTimeSync() {
     }
 
     // Mirror to DS1307 under I2C lock
-    if (sysState.rtcAvailable) {
-      if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    if (rtcAvail) {
+      if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
                             timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
         xSemaphoreGive(i2cMutex);
@@ -988,68 +1055,108 @@ void attemptTimeSync() {
       }
     }
   } else {
-    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-      if (!(sysState.activeErrors & ERR_NTP) && !(sysState.acknowledgedErrors & ERR_NTP)) {
-        sysState.activeErrors |= ERR_NTP;
-        storeLogEntry("Time sync failed.");
+    // Fall back to DS1307 RTC if NTP hasn't synced
+    syncFromRTC();
+  }
+}
+
+// Synchronize system clock from DS1307 Hardware RTC if available
+void syncFromRTC() {
+  bool rtcAvail = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    rtcAvail = sysState.rtcAvailable;
+    xSemaphoreGive(stateMutex);
+  }
+  if (!rtcAvail) return;
+
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (rtc.isrunning()) {
+      DateTime now = rtc.now();
+      xSemaphoreGive(i2cMutex);
+      if (now.year() >= 2024 && now.year() <= 2099) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)(now.unixtime() - gmtOffset_sec);
+        tv.tv_usec = 0;
+        settimeofday(&tv, nullptr);
+        configTime(gmtOffset_sec, daylightOffset_sec, "");
+
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sysState.validTimeSync = true;
+          sysState.validDateSync = true;
+          xSemaphoreGive(stateMutex);
+        }
       }
-      xSemaphoreGive(stateMutex);
+    } else {
+      xSemaphoreGive(i2cMutex);
     }
   }
 }
 
-// --- EEPROM Load & Save Implementations ---
+// --- EEPROM Load & Save Implementations (Guarded by configMutex) ---
 void saveSchedulesToEEPROM() {
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
   int addr = SCHEDULE_START_ADDR;
-  EEPROM.write(addr, (uint8_t)schedules.size());
+  EEPROM.write(addr, (uint8_t)scheduleCount);
   addr++;
-  for (const Schedule& s : schedules) {
-    EEPROM.put(addr, s);
+  for (size_t i = 0; i < scheduleCount; i++) {
+    EEPROM.put(addr, schedules[i]);
     addr += SCHEDULE_SIZE;
   }
   EEPROM.commit();
+  xSemaphoreGive(configMutex);
 }
 
 void loadSchedulesFromEEPROM() {
-  schedules.clear();
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
+  scheduleCount = 0;
   int addr = SCHEDULE_START_ADDR;
   int count = EEPROM.read(addr);
+  if (count == 255 || count < 0 || count > MAX_SCHEDULES) {
+    count = 0;
+  }
   addr++;
   for (int i = 0; i < count && i < MAX_SCHEDULES; i++) {
     Schedule s;
     EEPROM.get(addr, s);
-    schedules.push_back(s);
+    if (s.relayNumber >= 1 && s.relayNumber <= 4 && s.onHour >= 0 && s.onHour <= 23 && s.offHour >= 0 && s.offHour <= 23) {
+      schedules[scheduleCount++] = s;
+    }
     addr += SCHEDULE_SIZE;
   }
+  xSemaphoreGive(configMutex);
 }
 
 void saveIpAllowlistToEEPROM() {
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
   int addr = IP_ALLOWLIST_ADDR;
-  EEPROM.write(addr, (uint8_t)allowedIPs.size());
+  EEPROM.write(addr, (uint8_t)allowedIPCount);
   addr++;
-  for (const AllowedIP& ip : allowedIPs) {
-    EEPROM.put(addr, ip);
+  for (size_t i = 0; i < allowedIPCount; i++) {
+    EEPROM.put(addr, allowedIPs[i]);
     addr += sizeof(AllowedIP);
   }
   EEPROM.commit();
+  xSemaphoreGive(configMutex);
 }
 
 void loadIpAllowlistFromEEPROM() {
-  allowedIPs.clear();
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
+  allowedIPCount = 0;
   int addr = IP_ALLOWLIST_ADDR;
   int count = EEPROM.read(addr);
   if (count == 255 || count < 0 || count > MAX_ALLOWED_IPS) {
     count = 0;
   }
   addr++;
-  for (int i = 0; i < count; i++) {
+  for (int i = 0; i < count && i < MAX_ALLOWED_IPS; i++) {
     AllowedIP ip;
     EEPROM.get(addr, ip);
     ip.ip[15] = '\0';
     ip.note[15] = '\0';
-    allowedIPs.push_back(ip);
+    allowedIPs[allowedIPCount++] = ip;
     addr += sizeof(AllowedIP);
   }
+  xSemaphoreGive(configMutex);
 }
 
 void saveCalibrationSettings() {
@@ -1061,7 +1168,9 @@ void saveCalibrationSettings() {
 void loadCalibrationSettings() {
   CalibrationData storedData;
   EEPROM.get(CALIBRATION_START_ADDR, storedData);
-  if (storedData.internalOffset >= -10.0f && storedData.internalOffset <= 10.0f && storedData.externalOffset >= -10.0f && storedData.externalOffset <= 10.0f && storedData.externalHumidityOffset >= -100.0f && storedData.externalHumidityOffset <= 100.0f) {
+  if (storedData.internalOffset >= -10.0f && storedData.internalOffset <= 10.0f &&
+      storedData.externalOffset >= -10.0f && storedData.externalOffset <= 10.0f &&
+      storedData.externalHumidityOffset >= -100.0f && storedData.externalHumidityOffset <= 100.0f) {
     sensorCalibration = storedData;
   } else {
     sensorCalibration = { 0.0f, 0.0f, 0.0f };
@@ -1080,7 +1189,10 @@ void saveDisplaySchedule() {
 void loadDisplaySchedule() {
   DisplaySchedule stored;
   EEPROM.get(DISPLAY_SCHEDULE_ADDR, stored);
-  if (stored.magic == 0xDA && stored.onHour >= 0 && stored.onHour <= 23 && stored.onMinute >= 0 && stored.onMinute <= 59 && stored.offHour >= 0 && stored.offHour <= 23 && stored.offMinute >= 0 && stored.offMinute <= 59 && stored.overrideMode <= 2) {
+  if (stored.magic == 0xDA && stored.onHour >= 0 && stored.onHour <= 23 &&
+      stored.onMinute >= 0 && stored.onMinute <= 59 && stored.offHour >= 0 &&
+      stored.offHour <= 23 && stored.offMinute >= 0 && stored.offMinute <= 59 &&
+      stored.overrideMode <= 2) {
     displaySchedule = stored;
   } else {
     saveDisplaySchedule();
@@ -1219,7 +1331,7 @@ void loadAutoRebootConfig() {
   }
 }
 
-// --- Emergency Physical Switch Debounce Engine ---
+// --- Emergency Physical Switch Debounce Engine (With True State Restoration) ---
 void checkoverride1() {
   bool currentReading = (digitalRead(switch1Pin) == LOW);
   if (currentReading != switch1LastState) {
@@ -1229,7 +1341,7 @@ void checkoverride1() {
     switch1LastState = currentReading;
   }
 
-  bool ov1;
+  bool ov1 = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     xSemaphoreGive(stateMutex);
@@ -1240,8 +1352,6 @@ void checkoverride1() {
   if (currentReading && !ov1 && (millis() - switch1PressStartTime >= HOLD_DURATION)) {
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       sysState.overrideRelay1 = true;
-      if (!sysState.relay1State) sysState.relay1State = true;
-      if (!sysState.relay3State) sysState.relay3State = true;
       xSemaphoreGive(stateMutex);
     }
     syncRelayHardware();
@@ -1252,6 +1362,8 @@ void checkoverride1() {
       sysState.overrideRelay1 = false;
       xSemaphoreGive(stateMutex);
     }
+    // Restore scheduled state rather than leaving relays stuck ON
+    checkScheduleslaunch();
     syncRelayHardware();
     storeLogEntry("Wavemaker and Air Pump override deactivated");
     requestWsBroadcast();
@@ -1267,7 +1379,7 @@ void checkoverride2() {
     switch2LastState = currentReading;
   }
 
-  bool ov2;
+  bool ov2 = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     ov2 = sysState.overrideRelay2;
     xSemaphoreGive(stateMutex);
@@ -1278,8 +1390,6 @@ void checkoverride2() {
   if (currentReading && !ov2 && (millis() - switch2PressStartTime >= HOLD_DURATION)) {
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       sysState.overrideRelay2 = true;
-      sysState.relay2State = true;
-      sysState.relay4State = true;
       xSemaphoreGive(stateMutex);
     }
     syncRelayHardware();
@@ -1290,31 +1400,49 @@ void checkoverride2() {
       sysState.overrideRelay2 = false;
       xSemaphoreGive(stateMutex);
     }
+    // Restore scheduled state rather than leaving relays stuck ON
+    checkScheduleslaunch();
     syncRelayHardware();
     storeLogEntry("Lights override deactivated");
     requestWsBroadcast();
   }
 }
 
-// --- Schedule Checking Engines ---
+// --- Schedule Checking Engines (Resilient to Loop Jitter) ---
+static int lastCheckedScheduleHour = -1;
+static int lastCheckedScheduleMinute = -1;
+static int lastCheckedScheduleDay = -1;
+
 void checkSchedules() {
   struct tm timeinfo;
   if (!getRTCTime(&timeinfo)) return;
 
   int hours = timeinfo.tm_hour;
   int minutes = timeinfo.tm_min;
-  int seconds = timeinfo.tm_sec;
   int weekdayIndex = timeinfo.tm_wday;
 
-  for (const Schedule& schedule : schedules) {
+  // Fire once per minute transition
+  if (hours == lastCheckedScheduleHour && minutes == lastCheckedScheduleMinute && weekdayIndex == lastCheckedScheduleDay) {
+    return;
+  }
+  lastCheckedScheduleHour = hours;
+  lastCheckedScheduleMinute = minutes;
+  lastCheckedScheduleDay = weekdayIndex;
+
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+  for (size_t i = 0; i < scheduleCount; i++) {
+    const Schedule& schedule = schedules[i];
     if (!schedule.enabled || !schedule.daysOfWeek[weekdayIndex]) continue;
 
-    if (hours == schedule.onHour && minutes == schedule.onMinute && seconds == 0) {
+    if (hours == schedule.onHour && minutes == schedule.onMinute) {
       activateRelay(schedule.relayNumber, false);
-    } else if (hours == schedule.offHour && minutes == schedule.offMinute && seconds == 0) {
+    } else if (hours == schedule.offHour && minutes == schedule.offMinute) {
       deactivateRelay(schedule.relayNumber, false);
     }
   }
+
+  xSemaphoreGive(configMutex);
 }
 
 void checkScheduleslaunch() {
@@ -1330,38 +1458,52 @@ void checkScheduleslaunch() {
   bool relay2ShouldBeOn = false;
   bool relay3ShouldBeOn = false;
 
-  for (const Schedule& schedule : schedules) {
-    if (!schedule.enabled || !schedule.daysOfWeek[weekdayIndex]) continue;
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    for (size_t i = 0; i < scheduleCount; i++) {
+      const Schedule& schedule = schedules[i];
+      if (!schedule.enabled || !schedule.daysOfWeek[weekdayIndex]) continue;
 
-    unsigned long onMinutes = schedule.onHour * 60 + schedule.onMinute;
-    unsigned long offMinutes = schedule.offHour * 60 + schedule.offMinute;
+      unsigned long onMinutes = schedule.onHour * 60 + schedule.onMinute;
+      unsigned long offMinutes = schedule.offHour * 60 + schedule.offMinute;
 
-    bool shouldBeOn = false;
-    if (offMinutes > onMinutes) {
-      shouldBeOn = (currentTime >= onMinutes && currentTime < offMinutes);
-    } else {
-      shouldBeOn = (currentTime >= onMinutes || currentTime < offMinutes);
+      bool shouldBeOn = false;
+      if (offMinutes > onMinutes) {
+        shouldBeOn = (currentTime >= onMinutes && currentTime < offMinutes);
+      } else {
+        shouldBeOn = (currentTime >= onMinutes || currentTime < offMinutes);
+      }
+
+      if (schedule.relayNumber == 1) relay1ShouldBeOn |= shouldBeOn;
+      else if (schedule.relayNumber == 2) relay2ShouldBeOn |= shouldBeOn;
+      else if (schedule.relayNumber == 3) relay3ShouldBeOn |= shouldBeOn;
     }
-
-    if (schedule.relayNumber == 1) relay1ShouldBeOn |= shouldBeOn;
-    else if (schedule.relayNumber == 2) relay2ShouldBeOn |= shouldBeOn;
-    else if (schedule.relayNumber == 3) relay3ShouldBeOn |= shouldBeOn;
+    xSemaphoreGive(configMutex);
+  } else {
+    return;
   }
 
-  bool ov1 = sysState.overrideRelay1;
-  bool ov2 = sysState.overrideRelay2;
+  bool ov1 = false, ov2 = false;
+  bool r1 = false, r2 = false, r3 = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    ov1 = sysState.overrideRelay1;
+    ov2 = sysState.overrideRelay2;
+    r1 = sysState.relay1State;
+    r2 = sysState.relay2State;
+    r3 = sysState.relay3State;
+    xSemaphoreGive(stateMutex);
+  }
 
   if (!ov1) {
-    if (relay1ShouldBeOn && !sysState.relay1State) activateRelay(1, false);
-    else if (!relay1ShouldBeOn && sysState.relay1State) deactivateRelay(1, false);
+    if (relay1ShouldBeOn && !r1) activateRelay(1, false);
+    else if (!relay1ShouldBeOn && r1) deactivateRelay(1, false);
 
-    if (relay3ShouldBeOn && !sysState.relay3State) activateRelay(3, false);
-    else if (!relay3ShouldBeOn && sysState.relay3State) deactivateRelay(3, false);
+    if (relay3ShouldBeOn && !r3) activateRelay(3, false);
+    else if (!relay3ShouldBeOn && r3) deactivateRelay(3, false);
   }
 
   if (!ov2) {
-    if (relay2ShouldBeOn && !sysState.relay2State) activateRelay(2, false);
-    else if (!relay2ShouldBeOn && sysState.relay2State) deactivateRelay(2, false);
+    if (relay2ShouldBeOn && !r2) activateRelay(2, false);
+    else if (!relay2ShouldBeOn && r2) deactivateRelay(2, false);
   }
 }
 
@@ -1371,23 +1513,24 @@ void checkTemporarySchedules() {
 
   int hours = timeinfo.tm_hour;
   int minutes = timeinfo.tm_min;
-  int seconds = timeinfo.tm_sec;
 
-  for (auto it = temporarySchedules.begin(); it != temporarySchedules.end();) {
-    TemporarySchedule& schedule = *it;
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+  for (size_t i = 0; i < tempScheduleCount; ) {
+    TemporarySchedule& schedule = temporarySchedules[i];
     bool shouldRemove = false;
 
     if (!schedule.enabled) {
-      ++it;
+      i++;
       continue;
     }
 
-    if (schedule.hasOnTime && !schedule.onFired && hours == schedule.onHour && minutes == schedule.onMinute && seconds <= 1) {
+    if (schedule.hasOnTime && !schedule.onFired && hours == schedule.onHour && minutes == schedule.onMinute) {
       activateRelay(schedule.relayNumber, false);
       schedule.onFired = true;
     }
 
-    if (schedule.hasOffTime && !schedule.offFired && hours == schedule.offHour && minutes == schedule.offMinute && seconds <= 1) {
+    if (schedule.hasOffTime && !schedule.offFired && hours == schedule.offHour && minutes == schedule.offMinute) {
       deactivateRelay(schedule.relayNumber, false);
       schedule.offFired = true;
     }
@@ -1404,15 +1547,27 @@ void checkTemporarySchedules() {
       char buf[64];
       snprintf(buf, sizeof(buf), "Temporary schedule ID %d completed and removed", schedule.id);
       storeLogEntry(buf);
-      it = temporarySchedules.erase(it);
+      for (size_t j = i; j + 1 < tempScheduleCount; j++) {
+        temporarySchedules[j] = temporarySchedules[j + 1];
+      }
+      tempScheduleCount--;
     } else {
-      ++it;
+      i++;
     }
   }
+
+  xSemaphoreGive(configMutex);
 }
 
 // --- Non-Blocking Sensor Polling Implementations ---
 void pollSensorsNonBlocking() {
+  bool otaActive = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    otaActive = sysState.otaInProgress;
+    xSemaphoreGive(stateMutex);
+  }
+  if (otaActive) return;
+
   unsigned long now = millis();
 
   // 1) DS18B20 Water Temperature (2-Phase Non-Blocking: Request -> Wait 750ms -> Read)
@@ -1435,7 +1590,8 @@ void pollSensorsNonBlocking() {
       dsState = DS_IDLE;
       lastTempPoll = millis();
 
-      if (tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f) {
+      // Reject 85.0°C power-on scratchpad reading as well as disconnect
+      if (tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f && tempC != 85.0f) {
         float calTemp = tempC + sensorCalibration.internalOffset;
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
           sysState.waterTemp = calTemp;
@@ -1464,7 +1620,10 @@ void pollSensorsNonBlocking() {
             char failBuf[64];
             snprintf(failBuf, sizeof(failBuf), "Error: Water Temp sensor failed %d times", consecutiveTempFailures);
             storeLogEntry(failBuf);
-            sendEmailWithLogs("Water Temperature Sensor Error");
+            if (!emailInProgress && !emailRequestPending) {
+              strlcpy(pendingEmailTrigger, "Water Temperature Sensor Error", sizeof(pendingEmailTrigger));
+              emailRequestPending = true;
+            }
           }
           requestOledUpdate();
         }
@@ -1518,7 +1677,10 @@ void pollSensorsNonBlocking() {
           char failBuf[64];
           snprintf(failBuf, sizeof(failBuf), "Error: Ambient Temp sensor failed %d times", consecutiveExternalTempFailures);
           storeLogEntry(failBuf);
-          sendEmailWithLogs("Ambient Temperature Sensor Error");
+          if (!emailInProgress && !emailRequestPending) {
+            strlcpy(pendingEmailTrigger, "Ambient Temperature Sensor Error", sizeof(pendingEmailTrigger));
+            emailRequestPending = true;
+          }
         }
         requestOledUpdate();
       }
@@ -1529,14 +1691,13 @@ void pollSensorsNonBlocking() {
 // Immediate raw temperature reading for calibration / status
 void tempTemperature() {
   if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    sensors.requestTemperatures();
     float tempC = sensors.getTempCByIndex(0);
     float externalTempC = externalSensors.readTemperature();
     float hum = externalSensors.readHumidity();
     xSemaphoreGive(sensorMutex);
 
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f) {
+      if (tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f && tempC != 85.0f) {
         sysState.waterTemp = tempC + sensorCalibration.internalOffset;
         sysState.internalRaw = tempC;
       }
@@ -1553,21 +1714,20 @@ void tempTemperature() {
   }
 }
 
-// --- Heap-Safe Email Dispatch ---
+// --- Heap-Safe Email Dispatch (Checks Contiguous Heap & Limits TLS Buffers) ---
 void sendEmailWithLogs(const char* trigger) {
-  if (!emailConfig.enabled || !WiFi.isConnected() || emailInProgress) return;
+  if (!emailConfig.enabled || WiFi.status() != WL_CONNECTED || emailInProgress) return;
 
-  // Protect against mbedTLS out-of-memory crash: require at least 45KB contiguous heap
-  size_t freeHeap = ESP.getFreeHeap();
-  if (freeHeap < 45000) {
+  // Protect against mbedTLS OOM crash: require contiguous allocatable heap block >= 30KB
+  size_t maxAlloc = ESP.getMaxAllocHeap();
+  if (maxAlloc < 30000) {
     char warn[64];
-    snprintf(warn, sizeof(warn), "Email skipped: Low heap (%u bytes)", (unsigned int)freeHeap);
+    snprintf(warn, sizeof(warn), "Email skipped: Low max heap block (%u B)", (unsigned int)maxAlloc);
     storeLogEntry(warn);
     return;
   }
 
   emailInProgress = true;
-  tempTemperature();
 
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -1582,36 +1742,33 @@ void sendEmailWithLogs(const char* trigger) {
              timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
   }
 
-  // Generate logs attachment directly from memory ring buffer without file overhead
-  String logAttachment;
-  logAttachment.reserve(2500);
-  logAttachment = "{\"logs\":[";
+  // Generate logs attachment directly using fixed buffer
+  static char logAttachmentBuf[3072];
+  size_t offset = snprintf(logAttachmentBuf, sizeof(logAttachmentBuf), "{\"logs\":[");
   if (xSemaphoreTake(logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
     size_t start = (logCount == MAX_LOG_ENTRIES) ? logHead : 0;
-    for (size_t i = 0; i < logCount; i++) {
+    for (size_t i = 0; i < logCount && offset < sizeof(logAttachmentBuf) - 128; i++) {
       size_t idx = (start + i) % MAX_LOG_ENTRIES;
       const StaticLogEntry& e = logRingBuffer[idx];
-      if (i > 0) logAttachment += ",";
-      logAttachment += "{\"id\":";
-      logAttachment += String(e.id);
-      logAttachment += ",\"timestamp\":\"";
-      logAttachment += e.timestamp;
-      logAttachment += "\",\"message\":\"";
-      for (const char* p = e.message; *p; p++) {
-        if (*p == '"') logAttachment += "\\\"";
-        else if (*p == '\\') logAttachment += "\\\\";
-        else if (*p == '\n') logAttachment += "\\n";
-        else if (*p == '\r') continue;
-        else logAttachment += *p;
+      offset += snprintf(logAttachmentBuf + offset, sizeof(logAttachmentBuf) - offset,
+                         "%s{\"id\":%u,\"timestamp\":\"%s\",\"message\":\"",
+                         (i > 0) ? "," : "", e.id, e.timestamp);
+      for (const char* p = e.message; *p && offset < sizeof(logAttachmentBuf) - 32; p++) {
+        if (*p == '"') { logAttachmentBuf[offset++] = '\\'; logAttachmentBuf[offset++] = '"'; }
+        else if (*p == '\\') { logAttachmentBuf[offset++] = '\\'; logAttachmentBuf[offset++] = '\\'; }
+        else if (*p == '\n') { logAttachmentBuf[offset++] = '\\'; logAttachmentBuf[offset++] = 'n'; }
+        else if (*p == '\r') { continue; }
+        else { logAttachmentBuf[offset++] = *p; }
       }
-      logAttachment += "\"}";
+      offset += snprintf(logAttachmentBuf + offset, sizeof(logAttachmentBuf) - offset, "\"}");
     }
     xSemaphoreGive(logMutex);
   }
-  logAttachment += "]}";
+  snprintf(logAttachmentBuf + offset, sizeof(logAttachmentBuf) - offset, "]}");
 
   ssl_client.stop();
   ssl_client.setInsecure();
+  ssl_client.setHandshakeTimeout(10);
 
   SMTPMessage message;
   message.headers.add(rfc822_from, "Aquarium Control <" + String(emailConfig.senderAccount) + ">");
@@ -1654,8 +1811,8 @@ void sendEmailWithLogs(const char* trigger) {
   attachment.filename = "logs.json";
   attachment.mime = "application/json";
   attachment.name = "logs";
-  attachment.attach_file.blob = reinterpret_cast<const uint8_t*>(logAttachment.c_str());
-  attachment.attach_file.blob_size = logAttachment.length();
+  attachment.attach_file.blob = reinterpret_cast<const uint8_t*>(logAttachmentBuf);
+  attachment.attach_file.blob_size = strlen(logAttachmentBuf);
   message.attachments.add(attachment, attach_type_attachment);
 
   resetWatchdog();
@@ -1679,17 +1836,27 @@ void sendEmailWithLogs(const char* trigger) {
   emailInProgress = false;
 }
 
-// --- Authentication Helper ---
+// --- Zero-Heap Authentication Helper ---
 bool checkAuthentication() {
-  String clientIP = server.client().remoteIP().toString();
-  if (clientIP.startsWith("192.168.4.")) {
+  IPAddress clientIP = server.client().remoteIP();
+  // Check fallback AP subnet: 192.168.4.x
+  if (clientIP[0] == 192 && clientIP[1] == 168 && clientIP[2] == 4) {
     return true;
   }
-  for (const auto& allowedIp : allowedIPs) {
-    if (clientIP == String(allowedIp.ip)) {
-      return true;
+
+  char clientIPStr[16];
+  snprintf(clientIPStr, sizeof(clientIPStr), "%u.%u.%u.%u", clientIP[0], clientIP[1], clientIP[2], clientIP[3]);
+
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    for (size_t i = 0; i < allowedIPCount; i++) {
+      if (strncmp(clientIPStr, allowedIPs[i].ip, 16) == 0) {
+        xSemaphoreGive(configMutex);
+        return true;
+      }
     }
+    xSemaphoreGive(configMutex);
   }
+
   if (!server.authenticate(authConfig.username, authConfig.password)) {
     server.requestAuthentication();
     return false;
@@ -1745,7 +1912,7 @@ void handleSchedulesPage() {
 }
 
 void handleRelay1() {
-  bool ov1, state;
+  bool ov1 = false, state = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     state = sysState.relay1State;
@@ -1778,7 +1945,7 @@ void handleRelay1() {
 }
 
 void handleRelay2() {
-  bool ov2, state;
+  bool ov2 = false, state = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov2 = sysState.overrideRelay2;
     state = sysState.relay2State;
@@ -1811,7 +1978,7 @@ void handleRelay2() {
 }
 
 void handleRelay3() {
-  bool ov1, state;
+  bool ov1 = false, state = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     state = sysState.relay3State;
@@ -1909,80 +2076,82 @@ void handleBackupRestorePage() {
   server.send_P(200, "text/html", page_backup_restore);
 }
 
+// Zero-heap streaming backup response
 void handleBackup() {
-  JsonDocument doc;
-  doc["version"] = FIRMWARE_VERSION;
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Connection", "close");
+  server.send(200, "application/json", "");
 
-  JsonArray scheds = doc["schedules"].to<JsonArray>();
-  for (const Schedule& s : schedules) {
-    JsonObject sched = scheds.add<JsonObject>();
-    sched["relayNumber"] = s.relayNumber;
-    sched["onHour"] = s.onHour;
-    sched["onMinute"] = s.onMinute;
-    sched["offHour"] = s.offHour;
-    sched["offMinute"] = s.offMinute;
-    JsonArray days = sched["daysOfWeek"].to<JsonArray>();
-    for (int i = 0; i < 7; i++) {
-      days.add(s.daysOfWeek[i]);
+  char chunk[256];
+  snprintf(chunk, sizeof(chunk), "{\"version\":\"%s\",\"schedules\":[", FIRMWARE_VERSION);
+  server.sendContent(chunk);
+
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    for (size_t i = 0; i < scheduleCount; i++) {
+      const Schedule& s = schedules[i];
+      snprintf(chunk, sizeof(chunk),
+               "%s{\"relayNumber\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"enabled\":%s,\"daysOfWeek\":[%s,%s,%s,%s,%s,%s,%s]}",
+               (i > 0) ? "," : "", s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
+               s.enabled ? "true" : "false",
+               s.daysOfWeek[0] ? "true" : "false", s.daysOfWeek[1] ? "true" : "false",
+               s.daysOfWeek[2] ? "true" : "false", s.daysOfWeek[3] ? "true" : "false",
+               s.daysOfWeek[4] ? "true" : "false", s.daysOfWeek[5] ? "true" : "false",
+               s.daysOfWeek[6] ? "true" : "false");
+      server.sendContent(chunk);
     }
-    sched["enabled"] = s.enabled;
+    xSemaphoreGive(configMutex);
   }
+  server.sendContent("],");
 
-  JsonObject calib = doc["sensorCalibration"].to<JsonObject>();
-  calib["internalOffset"] = sensorCalibration.internalOffset;
-  calib["externalOffset"] = sensorCalibration.externalOffset;
+  snprintf(chunk, sizeof(chunk), "\"sensorCalibration\":{\"internalOffset\":%.2f,\"externalOffset\":%.2f},",
+           sensorCalibration.internalOffset, sensorCalibration.externalOffset);
+  server.sendContent(chunk);
 
-  JsonObject disp = doc["displaySchedule"].to<JsonObject>();
-  disp["onHour"] = displaySchedule.onHour;
-  disp["onMinute"] = displaySchedule.onMinute;
-  disp["offHour"] = displaySchedule.offHour;
-  disp["offMinute"] = displaySchedule.offMinute;
-  disp["overrideMode"] = displaySchedule.overrideMode;
+  snprintf(chunk, sizeof(chunk), "\"displaySchedule\":{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u},",
+           displaySchedule.onHour, displaySchedule.onMinute, displaySchedule.offHour, displaySchedule.offMinute, displaySchedule.overrideMode);
+  server.sendContent(chunk);
 
-  JsonObject email = doc["emailConfig"].to<JsonObject>();
-  email["enabled"] = emailConfig.enabled;
-  email["senderAccount"] = emailConfig.senderAccount;
-  email["senderPassword"] = emailConfig.senderPassword;
-  email["recipient"] = emailConfig.recipient;
+  snprintf(chunk, sizeof(chunk), "\"emailConfig\":{\"enabled\":%s,\"senderAccount\":\"%s\",\"senderPassword\":\"%s\",\"recipient\":\"%s\"},",
+           emailConfig.enabled ? "true" : "false", emailConfig.senderAccount, emailConfig.senderPassword, emailConfig.recipient);
+  server.sendContent(chunk);
 
-  JsonObject docker = doc["dockerConfig"].to<JsonObject>();
-  docker["enabled"] = dockerConfig.enabled;
+  snprintf(chunk, sizeof(chunk), "\"dockerConfig\":{\"enabled\":%s},", dockerConfig.enabled ? "true" : "false");
+  server.sendContent(chunk);
 
-  JsonObject auth = doc["authConfig"].to<JsonObject>();
-  auth["username"] = authConfig.username;
-  auth["password"] = authConfig.password;
+  snprintf(chunk, sizeof(chunk), "\"authConfig\":{\"username\":\"%s\",\"password\":\"%s\"},", authConfig.username, authConfig.password);
+  server.sendContent(chunk);
 
-  JsonObject wifi = doc["wifiConfig"].to<JsonObject>();
-  wifi["ssid"] = wifiConfig.ssid;
-  wifi["password"] = wifiConfig.password;
-  wifi["apSsid"] = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
-  wifi["apPassword"] = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
+  const char* curApSsid = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
+  const char* curApPw = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
+  snprintf(chunk, sizeof(chunk), "\"wifiConfig\":{\"ssid\":\"%s\",\"password\":\"%s\",\"apSsid\":\"%s\",\"apPassword\":\"%s\"},",
+           wifiConfig.ssid, wifiConfig.password, curApSsid, curApPw);
+  server.sendContent(chunk);
 
-  JsonObject theme = doc["themeConfig"].to<JsonObject>();
-  theme["isDarkMode"] = themeConfig.isDarkMode;
+  snprintf(chunk, sizeof(chunk), "\"themeConfig\":{\"isDarkMode\":%s},", themeConfig.isDarkMode ? "true" : "false");
+  server.sendContent(chunk);
 
-  JsonObject ntp = doc["ntpConfig"].to<JsonObject>();
-  ntp["server"] = ntpConfig.server;
+  snprintf(chunk, sizeof(chunk), "\"ntpConfig\":{\"server\":\"%s\"},", ntpConfig.server);
+  server.sendContent(chunk);
 
-  JsonObject autoReboot = doc["autoRebootConfig"].to<JsonObject>();
-  autoReboot["enabled"] = autoRebootConfig.enabled;
-  autoReboot["hour"] = autoRebootConfig.hour;
-  autoReboot["minute"] = autoRebootConfig.minute;
-  JsonArray arDays = autoReboot["days"].to<JsonArray>();
-  for (int i = 0; i < 7; i++) {
-    arDays.add(autoRebootConfig.days[i]);
+  snprintf(chunk, sizeof(chunk), "\"autoRebootConfig\":{\"enabled\":%s,\"hour\":%d,\"minute\":%d,\"days\":[%s,%s,%s,%s,%s,%s,%s]},",
+           autoRebootConfig.enabled ? "true" : "false", autoRebootConfig.hour, autoRebootConfig.minute,
+           autoRebootConfig.days[0] ? "true" : "false", autoRebootConfig.days[1] ? "true" : "false",
+           autoRebootConfig.days[2] ? "true" : "false", autoRebootConfig.days[3] ? "true" : "false",
+           autoRebootConfig.days[4] ? "true" : "false", autoRebootConfig.days[5] ? "true" : "false",
+           autoRebootConfig.days[6] ? "true" : "false");
+  server.sendContent(chunk);
+
+  server.sendContent("\"allowedIPs\":[");
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    for (size_t i = 0; i < allowedIPCount; i++) {
+      snprintf(chunk, sizeof(chunk), "%s{\"ip\":\"%s\",\"note\":\"%s\"}",
+               (i > 0) ? "," : "", allowedIPs[i].ip, allowedIPs[i].note);
+      server.sendContent(chunk);
+    }
+    xSemaphoreGive(configMutex);
   }
-
-  JsonArray ips = doc["allowedIPs"].to<JsonArray>();
-  for (const auto& ip : allowedIPs) {
-    JsonObject obj = ips.add<JsonObject>();
-    obj["ip"] = ip.ip;
-    obj["note"] = ip.note;
-  }
-
-  String output;
-  serializeJson(doc, output);
-  server.send(200, "application/json", output);
+  server.sendContent("]}");
+  server.sendContent(""); // Clean termination
 }
 
 void handleRestoreCheck() {
@@ -2052,24 +2221,28 @@ void handleRestore() {
   }
 
   if (doc.containsKey("schedules")) {
-    schedules.clear();
-    JsonArray scheds = doc["schedules"].as<JsonArray>();
-    for (JsonObject sched : scheds) {
-      Schedule s;
-      s.id = sched["id"] | (int)millis();
-      s.relayNumber = sched["relayNumber"];
-      s.onHour = sched["onHour"];
-      s.onMinute = sched["onMinute"];
-      s.offHour = sched["offHour"];
-      s.offMinute = sched["offMinute"];
-      JsonArray days = sched["daysOfWeek"].as<JsonArray>();
-      for (int i = 0; i < 7 && i < (int)days.size(); i++) {
-        s.daysOfWeek[i] = days[i];
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      scheduleCount = 0;
+      JsonArray scheds = doc["schedules"].as<JsonArray>();
+      for (JsonObject sched : scheds) {
+        if (scheduleCount >= MAX_SCHEDULES) break;
+        Schedule s;
+        s.id = sched["id"] | (int)millis();
+        s.relayNumber = sched["relayNumber"];
+        s.onHour = sched["onHour"];
+        s.onMinute = sched["onMinute"];
+        s.offHour = sched["offHour"];
+        s.offMinute = sched["offMinute"];
+        JsonArray days = sched["daysOfWeek"].as<JsonArray>();
+        for (int i = 0; i < 7 && i < (int)days.size(); i++) {
+          s.daysOfWeek[i] = days[i];
+        }
+        s.enabled = sched["enabled"];
+        schedules[scheduleCount++] = s;
       }
-      s.enabled = sched["enabled"];
-      schedules.push_back(s);
+      xSemaphoreGive(configMutex);
+      saveSchedulesToEEPROM();
     }
-    saveSchedulesToEEPROM();
   }
 
   if (doc.containsKey("sensorCalibration")) {
@@ -2144,36 +2317,33 @@ void handleRestore() {
   }
 
   if (doc.containsKey("allowedIPs")) {
-    allowedIPs.clear();
-    JsonArray array = doc["allowedIPs"].as<JsonArray>();
-    for (JsonObject obj : array) {
-      if (allowedIPs.size() >= MAX_ALLOWED_IPS) break;
-      AllowedIP allowedIp;
-      strlcpy(allowedIp.ip, obj["ip"] | "", sizeof(allowedIp.ip));
-      strlcpy(allowedIp.note, obj["note"] | "", sizeof(allowedIp.note));
-      allowedIPs.push_back(allowedIp);
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      allowedIPCount = 0;
+      JsonArray array = doc["allowedIPs"].as<JsonArray>();
+      for (JsonObject obj : array) {
+        if (allowedIPCount >= MAX_ALLOWED_IPS) break;
+        AllowedIP allowedIp;
+        strlcpy(allowedIp.ip, obj["ip"] | "", sizeof(allowedIp.ip));
+        strlcpy(allowedIp.note, obj["note"] | "", sizeof(allowedIp.note));
+        allowedIPs[allowedIPCount++] = allowedIp;
+      }
+      xSemaphoreGive(configMutex);
+      saveIpAllowlistToEEPROM();
     }
-    saveIpAllowlistToEEPROM();
   }
 
   storeLogEntry("Configuration completely restored from backup");
   server.send(200, "application/json", "{\"status\":\"success\"}");
-  delay(1000);
+  delay(500);
   bootCrashCount = 0;
   ESP.restart();
 }
 
 void handleTime() {
-  if (!sysState.validTimeSync) {
-    server.sendHeader("Connection", "close");
-    server.send(503, "text/plain", "Time not synced");
-    return;
-  }
-
   struct tm t;
   if (!getRTCTime(&t)) {
     server.sendHeader("Connection", "close");
-    server.send(503, "text/plain", !sysState.rtcAvailable ? "RTC unavailable: DS1307 not found" : "RTC read failed");
+    server.send(503, "text/plain", "Time not synced");
     return;
   }
 
@@ -2198,7 +2368,7 @@ void handleSyncTime() {
       configTime(gmtOffset_sec, daylightOffset_sec, "");
 
       if (sysState.rtcAvailable) {
-        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
           rtc.adjust(DateTime((uint32_t)timestamp));
           xSemaphoreGive(i2cMutex);
         }
@@ -2220,35 +2390,45 @@ void handleSyncTime() {
 }
 
 void handleSyncNTP() {
-  attemptTimeSync();
-  if (!(sysState.activeErrors & ERR_NTP) && !(sysState.acknowledgedErrors & ERR_NTP)) {
+  attemptTimeSyncNonBlocking();
+  uint16_t errors = 0;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    errors = sysState.activeErrors;
+    xSemaphoreGive(stateMutex);
+  }
+  if (!(errors & ERR_NTP)) {
     server.send(200, "application/json", "{\"status\":\"success\"}");
   } else {
     server.send(500, "application/json", "{\"error\":\"Failed to sync with NTP server\"}");
   }
 }
 
+// Zero-heap streaming schedules response
 void handleGetSchedules() {
-  String json;
-  json.reserve(schedules.size() * 160 + 10);
-  json = "[";
-  for (size_t i = 0; i < schedules.size(); i++) {
-    if (i > 0) json += ",";
-    const Schedule& s = schedules[i];
-    char buf[180];
-    snprintf(buf, sizeof(buf),
-             "{\"id\":%u,\"relay\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"enabled\":%s,\"daysOfWeek\":[%s,%s,%s,%s,%s,%s,%s]}",
-             (unsigned int)i, s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
-             s.enabled ? "true" : "false",
-             s.daysOfWeek[0] ? "true" : "false", s.daysOfWeek[1] ? "true" : "false",
-             s.daysOfWeek[2] ? "true" : "false", s.daysOfWeek[3] ? "true" : "false",
-             s.daysOfWeek[4] ? "true" : "false", s.daysOfWeek[5] ? "true" : "false",
-             s.daysOfWeek[6] ? "true" : "false");
-    json += buf;
-  }
-  json += "]";
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.sendHeader("Connection", "close");
-  server.send(200, "application/json", json);
+  server.send(200, "application/json", "");
+  server.sendContent("[");
+
+  char buf[200];
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    for (size_t i = 0; i < scheduleCount; i++) {
+      const Schedule& s = schedules[i];
+      snprintf(buf, sizeof(buf),
+               "%s{\"id\":%u,\"relay\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"enabled\":%s,\"daysOfWeek\":[%s,%s,%s,%s,%s,%s,%s]}",
+               (i > 0) ? "," : "", (unsigned int)i, s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
+               s.enabled ? "true" : "false",
+               s.daysOfWeek[0] ? "true" : "false", s.daysOfWeek[1] ? "true" : "false",
+               s.daysOfWeek[2] ? "true" : "false", s.daysOfWeek[3] ? "true" : "false",
+               s.daysOfWeek[4] ? "true" : "false", s.daysOfWeek[5] ? "true" : "false",
+               s.daysOfWeek[6] ? "true" : "false");
+      server.sendContent(buf);
+    }
+    xSemaphoreGive(configMutex);
+  }
+
+  server.sendContent("]");
+  server.sendContent(""); // Clean termination
 }
 
 void handleAddSchedule() {
@@ -2256,14 +2436,20 @@ void handleAddSchedule() {
     JsonDocument doc;
     DeserializationError error = deserializeJson(doc, server.arg("plain"));
     if (!error) {
-      if (!doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
+      if (!doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") ||
+          doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
         server.send(400, "application/json", "{\"error\":\"Missing relay, onTime, or offTime\"}");
         storeLogEntry("Add Schedule failed: Missing fields.");
         return;
       }
 
+      if (scheduleCount >= MAX_SCHEDULES) {
+        server.send(400, "application/json", "{\"error\":\"Maximum schedule limit reached\"}");
+        return;
+      }
+
       Schedule newSchedule;
-      newSchedule.id = schedules.size();
+      newSchedule.id = scheduleCount;
       newSchedule.relayNumber = doc["relay"].as<int>();
       const char* onTime = doc["onTime"];
       const char* offTime = doc["offTime"];
@@ -2285,30 +2471,38 @@ void handleAddSchedule() {
       }
 
       bool conflict = false;
-      for (const Schedule& existing : schedules) {
-        if (existing.relayNumber == newSchedule.relayNumber && existing.enabled) {
-          bool shareDay = false;
-          for (int i = 0; i < 7; i++) {
-            if (newSchedule.daysOfWeek[i] && existing.daysOfWeek[i]) {
-              shareDay = true;
+      if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (size_t i = 0; i < scheduleCount; i++) {
+          const Schedule& existing = schedules[i];
+          if (existing.relayNumber == newSchedule.relayNumber && existing.enabled) {
+            bool shareDay = false;
+            for (int d = 0; d < 7; d++) {
+              if (newSchedule.daysOfWeek[d] && existing.daysOfWeek[d]) {
+                shareDay = true;
+                break;
+              }
+            }
+            if (!shareDay) continue;
+
+            int existingStart = existing.onHour * 60 + existing.onMinute;
+            int existingEnd = existing.offHour * 60 + existing.offMinute;
+            int newStart = newSchedule.onHour * 60 + newSchedule.onMinute;
+            int newEnd = newSchedule.offHour * 60 + newSchedule.offMinute;
+
+            if (existingEnd <= existingStart) existingEnd += 1440;
+            if (newEnd <= newStart) newEnd += 1440;
+
+            if ((newStart < existingEnd) && (existingStart < newEnd)) {
+              conflict = true;
               break;
             }
           }
-          if (!shareDay) continue;
-
-          int existingStart = existing.onHour * 60 + existing.onMinute;
-          int existingEnd = existing.offHour * 60 + existing.offMinute;
-          int newStart = newSchedule.onHour * 60 + newSchedule.onMinute;
-          int newEnd = newSchedule.offHour * 60 + newSchedule.offMinute;
-
-          if (existingEnd <= existingStart) existingEnd += 1440;
-          if (newEnd <= newStart) newEnd += 1440;
-
-          if ((newStart < existingEnd) && (existingStart < newEnd)) {
-            conflict = true;
-            break;
-          }
         }
+
+        if (!conflict) {
+          schedules[scheduleCount++] = newSchedule;
+        }
+        xSemaphoreGive(configMutex);
       }
 
       if (conflict) {
@@ -2319,7 +2513,6 @@ void handleAddSchedule() {
         return;
       }
 
-      schedules.push_back(newSchedule);
       saveSchedulesToEEPROM();
       server.send(200, "application/json", "{\"status\":\"success\"}");
       requestWsBroadcast();
@@ -2340,7 +2533,7 @@ void handleEditSchedule() {
       }
 
       int id = doc["id"].as<int>();
-      if (id < 0 || id >= (int)schedules.size()) {
+      if (id < 0 || id >= (int)scheduleCount) {
         server.send(400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
         return;
       }
@@ -2367,32 +2560,39 @@ void handleEditSchedule() {
       }
 
       bool conflict = false;
-      for (size_t i = 0; i < schedules.size(); i++) {
-        if ((int)i == id) continue;
-        const Schedule& existing = schedules[i];
-        if (existing.relayNumber == updatedSchedule.relayNumber && existing.enabled) {
-          bool shareDay = false;
-          for (int j = 0; j < 7; j++) {
-            if (updatedSchedule.daysOfWeek[j] && existing.daysOfWeek[j]) {
-              shareDay = true;
+      if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (size_t i = 0; i < scheduleCount; i++) {
+          if ((int)i == id) continue;
+          const Schedule& existing = schedules[i];
+          if (existing.relayNumber == updatedSchedule.relayNumber && existing.enabled) {
+            bool shareDay = false;
+            for (int j = 0; j < 7; j++) {
+              if (updatedSchedule.daysOfWeek[j] && existing.daysOfWeek[j]) {
+                shareDay = true;
+                break;
+              }
+            }
+            if (!shareDay) continue;
+
+            int existingStart = existing.onHour * 60 + existing.onMinute;
+            int existingEnd = existing.offHour * 60 + existing.offMinute;
+            int newStart = updatedSchedule.onHour * 60 + updatedSchedule.onMinute;
+            int newEnd = updatedSchedule.offHour * 60 + updatedSchedule.offMinute;
+
+            if (existingEnd <= existingStart) existingEnd += 1440;
+            if (newEnd <= newStart) newEnd += 1440;
+
+            if ((newStart < existingEnd) && (existingStart < newEnd)) {
+              conflict = true;
               break;
             }
           }
-          if (!shareDay) continue;
-
-          int existingStart = existing.onHour * 60 + existing.onMinute;
-          int existingEnd = existing.offHour * 60 + existing.offMinute;
-          int newStart = updatedSchedule.onHour * 60 + updatedSchedule.onMinute;
-          int newEnd = updatedSchedule.offHour * 60 + updatedSchedule.offMinute;
-
-          if (existingEnd <= existingStart) existingEnd += 1440;
-          if (newEnd <= newStart) newEnd += 1440;
-
-          if ((newStart < existingEnd) && (existingStart < newEnd)) {
-            conflict = true;
-            break;
-          }
         }
+
+        if (!conflict) {
+          schedules[id] = updatedSchedule;
+        }
+        xSemaphoreGive(configMutex);
       }
 
       if (conflict) {
@@ -2400,7 +2600,6 @@ void handleEditSchedule() {
         return;
       }
 
-      schedules[id] = updatedSchedule;
       saveSchedulesToEEPROM();
       server.send(200, "application/json", "{\"status\":\"success\"}");
       requestWsBroadcast();
@@ -2413,13 +2612,20 @@ void handleEditSchedule() {
 void handleDeleteSchedule() {
   if (server.hasArg("id")) {
     int id = server.arg("id").toInt();
-    if (id >= 0 && id < (int)schedules.size()) {
-      schedules.erase(schedules.begin() + id);
-      saveSchedulesToEEPROM();
-      storeLogEntry("Schedule deleted successfully");
-      server.send(200, "application/json", "{\"status\":\"success\"}");
-      requestWsBroadcast();
-      return;
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (id >= 0 && id < (int)scheduleCount) {
+        for (size_t i = id; i + 1 < scheduleCount; i++) {
+          schedules[i] = schedules[i + 1];
+        }
+        scheduleCount--;
+        xSemaphoreGive(configMutex);
+        saveSchedulesToEEPROM();
+        storeLogEntry("Schedule deleted successfully");
+        server.send(200, "application/json", "{\"status\":\"success\"}");
+        requestWsBroadcast();
+        return;
+      }
+      xSemaphoreGive(configMutex);
     }
   }
   server.send(400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
@@ -2432,15 +2638,19 @@ void handleUpdateSchedule() {
     if (!error) {
       int id = doc["id"];
       bool enabled = doc["enabled"];
-      if (id >= 0 && id < (int)schedules.size()) {
-        schedules[id].enabled = enabled;
-        saveSchedulesToEEPROM();
-        char buf[64];
-        snprintf(buf, sizeof(buf), "Schedule ID %d %s", id, enabled ? "activated." : "deactivated.");
-        storeLogEntry(buf);
-        server.send(200, "application/json", "{\"status\":\"success\"}");
-        requestWsBroadcast();
-        return;
+      if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (id >= 0 && id < (int)scheduleCount) {
+          schedules[id].enabled = enabled;
+          xSemaphoreGive(configMutex);
+          saveSchedulesToEEPROM();
+          char buf[64];
+          snprintf(buf, sizeof(buf), "Schedule ID %d %s", id, enabled ? "activated." : "deactivated.");
+          storeLogEntry(buf);
+          server.send(200, "application/json", "{\"status\":\"success\"}");
+          requestWsBroadcast();
+          return;
+        }
+        xSemaphoreGive(configMutex);
       }
     }
   }
@@ -2532,16 +2742,13 @@ void handleApiClearError() {
 }
 
 void handleGetErrorStatus() {
-  uint16_t active, ack;
-  bool synced;
+  uint16_t active = 0, ack = 0;
+  bool synced = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     active = sysState.activeErrors;
     ack = sysState.acknowledgedErrors;
     synced = sysState.validTimeSync;
     xSemaphoreGive(stateMutex);
-  } else {
-    active = ack = 0;
-    synced = false;
   }
 
   char buf[128];
@@ -2561,7 +2768,6 @@ void handleOneClickLight() {
   }
 
   if (on) {
-    // Quick hardware pulse
     digitalWrite(relay2, HIGH);
     delay(100);
     digitalWrite(relay2, LOW);
@@ -2573,25 +2779,30 @@ void handleOneClickLight() {
   }
 }
 
+// Zero-heap streaming temporary schedules response
 void handleGetTemporarySchedules() {
-  String json;
-  json.reserve(temporarySchedules.size() * 160 + 10);
-  json = "[";
-  for (size_t i = 0; i < temporarySchedules.size(); i++) {
-    if (i > 0) json += ",";
-    const TemporarySchedule& s = temporarySchedules[i];
-    char buf[160];
-    snprintf(buf, sizeof(buf),
-             "{\"id\":%d,\"relay\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,"
-             "\"hasOnTime\":%s,\"hasOffTime\":%s,\"enabled\":%s}",
-             s.id, s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
-             s.hasOnTime ? "true" : "false", s.hasOffTime ? "true" : "false",
-             s.enabled ? "true" : "false");
-    json += buf;
-  }
-  json += "]";
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.sendHeader("Connection", "close");
-  server.send(200, "application/json", json);
+  server.send(200, "application/json", "");
+  server.sendContent("[");
+
+  char buf[180];
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    for (size_t i = 0; i < tempScheduleCount; i++) {
+      const TemporarySchedule& s = temporarySchedules[i];
+      snprintf(buf, sizeof(buf),
+               "%s{\"id\":%d,\"relay\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,"
+               "\"hasOnTime\":%s,\"hasOffTime\":%s,\"enabled\":%s}",
+               (i > 0) ? "," : "", s.id, s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
+               s.hasOnTime ? "true" : "false", s.hasOffTime ? "true" : "false",
+               s.enabled ? "true" : "false");
+      server.sendContent(buf);
+    }
+    xSemaphoreGive(configMutex);
+  }
+
+  server.sendContent("]");
+  server.sendContent(""); // Clean termination
 }
 
 void handleAddTemporarySchedule() {
@@ -2605,54 +2816,60 @@ void handleAddTemporarySchedule() {
       }
 
       int relayNumber = doc["relay"].as<int>();
-      int existingCount = 0;
-      for (const auto& s : temporarySchedules) {
-        if (s.relayNumber == relayNumber) existingCount++;
-      }
-      if (existingCount >= 2) {
-        server.send(400, "application/json", "{\"error\":\"Each relay can have a maximum of 2 temporary schedules\"}");
-        return;
-      }
+      if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        int existingCount = 0;
+        for (size_t i = 0; i < tempScheduleCount; i++) {
+          if (temporarySchedules[i].relayNumber == relayNumber) existingCount++;
+        }
+        if (existingCount >= 2 || tempScheduleCount >= MAX_TEMP_SCHEDULES) {
+          xSemaphoreGive(configMutex);
+          server.send(400, "application/json", "{\"error\":\"Maximum 2 temporary schedules allowed per relay\"}");
+          return;
+        }
 
-      TemporarySchedule newSchedule;
-      newSchedule.id = tempScheduleIdCounter++;
-      newSchedule.relayNumber = relayNumber;
-      newSchedule.enabled = true;
-      newSchedule.onFired = false;
-      newSchedule.offFired = false;
+        TemporarySchedule newSchedule;
+        newSchedule.id = tempScheduleIdCounter++;
+        newSchedule.relayNumber = relayNumber;
+        newSchedule.enabled = true;
+        newSchedule.onFired = false;
+        newSchedule.offFired = false;
 
-      if (doc.containsKey("onTime") && !doc["onTime"].isNull()) {
-        const char* onTime = doc["onTime"];
-        if (strlen(onTime) >= 5) {
-          newSchedule.onHour = (onTime[0] - '0') * 10 + (onTime[1] - '0');
-          newSchedule.onMinute = (onTime[3] - '0') * 10 + (onTime[4] - '0');
-          newSchedule.hasOnTime = true;
+        if (doc.containsKey("onTime") && !doc["onTime"].isNull()) {
+          const char* onTime = doc["onTime"];
+          if (strlen(onTime) >= 5) {
+            newSchedule.onHour = (onTime[0] - '0') * 10 + (onTime[1] - '0');
+            newSchedule.onMinute = (onTime[3] - '0') * 10 + (onTime[4] - '0');
+            newSchedule.hasOnTime = true;
+          } else newSchedule.hasOnTime = false;
         } else newSchedule.hasOnTime = false;
-      } else newSchedule.hasOnTime = false;
 
-      if (doc.containsKey("offTime") && !doc["offTime"].isNull()) {
-        const char* offTime = doc["offTime"];
-        if (strlen(offTime) >= 5) {
-          newSchedule.offHour = (offTime[0] - '0') * 10 + (offTime[1] - '0');
-          newSchedule.offMinute = (offTime[3] - '0') * 10 + (offTime[4] - '0');
-          newSchedule.hasOffTime = true;
+        if (doc.containsKey("offTime") && !doc["offTime"].isNull()) {
+          const char* offTime = doc["offTime"];
+          if (strlen(offTime) >= 5) {
+            newSchedule.offHour = (offTime[0] - '0') * 10 + (offTime[1] - '0');
+            newSchedule.offMinute = (offTime[3] - '0') * 10 + (offTime[4] - '0');
+            newSchedule.hasOffTime = true;
+          } else newSchedule.hasOffTime = false;
         } else newSchedule.hasOffTime = false;
-      } else newSchedule.hasOffTime = false;
 
-      if (!newSchedule.hasOnTime && !newSchedule.hasOffTime) {
-        server.send(400, "application/json", "{\"error\":\"Must provide at least start time or end time\"}");
+        if (!newSchedule.hasOnTime && !newSchedule.hasOffTime) {
+          xSemaphoreGive(configMutex);
+          server.send(400, "application/json", "{\"error\":\"Must provide at least start time or end time\"}");
+          return;
+        }
+
+        temporarySchedules[tempScheduleCount++] = newSchedule;
+        xSemaphoreGive(configMutex);
+
+        char ret[64];
+        snprintf(ret, sizeof(ret), "{\"status\":\"success\",\"id\":%d}", newSchedule.id);
+        server.send(200, "application/json", ret);
+
+        char logMsg[96];
+        snprintf(logMsg, sizeof(logMsg), "Temporary schedule added for relay %d", newSchedule.relayNumber);
+        storeLogEntry(logMsg);
         return;
       }
-
-      temporarySchedules.push_back(newSchedule);
-      char ret[64];
-      snprintf(ret, sizeof(ret), "{\"status\":\"success\",\"id\":%d}", newSchedule.id);
-      server.send(200, "application/json", ret);
-
-      char logMsg[96];
-      snprintf(logMsg, sizeof(logMsg), "Temporary schedule added for relay %d", newSchedule.relayNumber);
-      storeLogEntry(logMsg);
-      return;
     }
   }
   server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
@@ -2661,13 +2878,20 @@ void handleAddTemporarySchedule() {
 void handleDeleteTemporarySchedule() {
   if (server.hasArg("id")) {
     int id = server.arg("id").toInt();
-    for (auto it = temporarySchedules.begin(); it != temporarySchedules.end(); ++it) {
-      if (it->id == id) {
-        temporarySchedules.erase(it);
-        storeLogEntry("Temporary schedule deleted successfully");
-        server.send(200, "application/json", "{\"status\":\"success\"}");
-        return;
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      for (size_t i = 0; i < tempScheduleCount; i++) {
+        if (temporarySchedules[i].id == id) {
+          for (size_t j = i; j + 1 < tempScheduleCount; j++) {
+            temporarySchedules[j] = temporarySchedules[j + 1];
+          }
+          tempScheduleCount--;
+          xSemaphoreGive(configMutex);
+          storeLogEntry("Temporary schedule deleted successfully");
+          server.send(200, "application/json", "{\"status\":\"success\"}");
+          return;
+        }
       }
+      xSemaphoreGive(configMutex);
     }
   }
   server.send(400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
@@ -2711,14 +2935,12 @@ void handleSaveCalibrationSettings() {
 }
 
 void handleGetRawTemperatureData() {
-  float intRaw, extRaw, humRaw;
+  float intRaw = 0.0f, extRaw = 0.0f, humRaw = 0.0f;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     intRaw = sysState.internalRaw;
     extRaw = sysState.externalRaw;
     humRaw = sysState.externalHumRaw;
     xSemaphoreGive(stateMutex);
-  } else {
-    intRaw = extRaw = humRaw = 0.0f;
   }
 
   char buf[128];
@@ -2737,12 +2959,18 @@ void handleDisplayCtrlPage() {
 
 void handleGetDisplaySchedule() {
   if (!checkAuthentication()) return;
+  bool dispOn = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    dispOn = sysState.oledPhysicalState;
+    xSemaphoreGive(stateMutex);
+  }
+
   char buf[160];
   snprintf(buf, sizeof(buf),
            "{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u,\"enabled\":%s,\"displayOn\":%s}",
            displaySchedule.onHour, displaySchedule.onMinute, displaySchedule.offHour, displaySchedule.offMinute,
            displaySchedule.overrideMode, displaySchedule.enabled ? "true" : "false",
-           sysState.oledPhysicalState ? "true" : "false");
+           dispOn ? "true" : "false");
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", buf);
 }
@@ -2968,18 +3196,26 @@ void handleSaveAuthConfig() {
   server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
+// Zero-heap streaming IP allowlist response
 void handleGetIpAllowlist() {
   if (!checkAuthentication()) return;
-  JsonDocument doc;
-  JsonArray array = doc.to<JsonArray>();
-  for (const auto& ip : allowedIPs) {
-    JsonObject obj = array.add<JsonObject>();
-    obj["ip"] = ip.ip;
-    obj["note"] = ip.note;
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Connection", "close");
+  server.send(200, "application/json", "");
+  server.sendContent("[");
+
+  char buf[96];
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    for (size_t i = 0; i < allowedIPCount; i++) {
+      snprintf(buf, sizeof(buf), "%s{\"ip\":\"%s\",\"note\":\"%s\"}",
+               (i > 0) ? "," : "", allowedIPs[i].ip, allowedIPs[i].note);
+      server.sendContent(buf);
+    }
+    xSemaphoreGive(configMutex);
   }
-  String output;
-  serializeJson(doc, output);
-  server.send(200, "application/json", output);
+
+  server.sendContent("]");
+  server.sendContent(""); // Clean termination
 }
 
 void handleSaveIpAllowlist() {
@@ -2988,19 +3224,22 @@ void handleSaveIpAllowlist() {
     JsonDocument doc;
     DeserializationError error = deserializeJson(doc, server.arg("plain"));
     if (!error && doc.is<JsonArray>()) {
-      allowedIPs.clear();
-      JsonArray array = doc.as<JsonArray>();
-      for (JsonObject obj : array) {
-        if (allowedIPs.size() >= MAX_ALLOWED_IPS) break;
-        AllowedIP allowedIp;
-        strlcpy(allowedIp.ip, obj["ip"] | "", sizeof(allowedIp.ip));
-        strlcpy(allowedIp.note, obj["note"] | "", sizeof(allowedIp.note));
-        allowedIPs.push_back(allowedIp);
+      if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        allowedIPCount = 0;
+        JsonArray array = doc.as<JsonArray>();
+        for (JsonObject obj : array) {
+          if (allowedIPCount >= MAX_ALLOWED_IPS) break;
+          AllowedIP allowedIp;
+          strlcpy(allowedIp.ip, obj["ip"] | "", sizeof(allowedIp.ip));
+          strlcpy(allowedIp.note, obj["note"] | "", sizeof(allowedIp.note));
+          allowedIPs[allowedIPCount++] = allowedIp;
+        }
+        xSemaphoreGive(configMutex);
+        saveIpAllowlistToEEPROM();
+        server.send(200, "application/json", "{\"success\":true}");
+        storeLogEntry("IP Allowlist updated");
+        return;
       }
-      saveIpAllowlistToEEPROM();
-      server.send(200, "application/json", "{\"success\":true}");
-      storeLogEntry("IP Allowlist updated");
-      return;
     }
   }
   server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
@@ -3012,16 +3251,26 @@ void handleWifiConfigPage() {
   server.send_P(200, "text/html", wifiConfigPage);
 }
 
+// Clean Wi-Fi Scan (Streams results & deletes scan memory to prevent leak)
 void handleWifiScan() {
   if (!checkAuthentication()) return;
-  int n = WiFi.scanNetworks();
-  String json = "[";
+  int n = WiFi.scanNetworks(false, false);
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Connection", "close");
+  server.send(200, "application/json", "");
+  server.sendContent("[");
+
+  char buf[96];
   for (int i = 0; i < n; ++i) {
-    if (i > 0) json += ",";
-    json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",\"rssi\":" + String(WiFi.RSSI(i)) + "}";
+    snprintf(buf, sizeof(buf), "%s{\"ssid\":\"%s\",\"rssi\":%d}",
+             (i > 0) ? "," : "", WiFi.SSID(i).c_str(), WiFi.RSSI(i));
+    server.sendContent(buf);
   }
-  json += "]";
-  server.send(200, "application/json", json);
+
+  server.sendContent("]");
+  server.sendContent(""); // Clean termination
+  WiFi.scanDelete();      // Free internal scan list from heap
 }
 
 void handleGetWifiConfig() {
@@ -3127,26 +3376,8 @@ void handleSetNtpConfig() {
   saveNtpConfig();
 
   configTime(gmtOffset_sec, daylightOffset_sec, ntpConfig.server);
-  struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 10000)) {
-    if (sysState.rtcAvailable) {
-      if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-        rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-                            timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
-        xSemaphoreGive(i2cMutex);
-      }
-    }
-    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-      sysState.validTimeSync = true;
-      sysState.validDateSync = true;
-      sysState.activeErrors &= ~ERR_NTP;
-      sysState.acknowledgedErrors &= ~ERR_NTP;
-      xSemaphoreGive(stateMutex);
-    }
-    server.send(200, "application/json", "{\"success\":true}");
-  } else {
-    server.send(200, "application/json", "{\"success\":false,\"error\":\"Failed to sync time\"}");
-  }
+  attemptTimeSyncNonBlocking();
+  server.send(200, "application/json", "{\"success\":true}");
 }
 
 bool testNtpServerPing(const char* ntpServerName) {
@@ -3172,7 +3403,7 @@ bool testNtpServerPing(const char* ntpServerName) {
   udp.endPacket();
 
   unsigned long startMs = millis();
-  while (millis() - startMs < 3000) {
+  while (millis() - startMs < 2000) {
     resetWatchdog();
     int size = udp.parsePacket();
     if (size >= 48) {
@@ -3214,8 +3445,13 @@ void handleOtaPage() {
 
 void handleOtaStatus() {
   if (!checkAuthentication()) return;
+  bool pending = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    pending = sysState.pendingScheduledUpdate;
+    xSemaphoreGive(stateMutex);
+  }
   char buf[64];
-  snprintf(buf, sizeof(buf), "{\"pendingUpdate\":%s}", sysState.pendingScheduledUpdate ? "true" : "false");
+  snprintf(buf, sizeof(buf), "{\"pendingUpdate\":%s}", pending ? "true" : "false");
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", buf);
 }
@@ -3224,7 +3460,10 @@ void handleRollback() {
   if (!checkAuthentication()) return;
   if (Update.canRollBack()) {
     if (Update.rollBack()) {
-      sysState.pendingScheduledUpdate = false;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        sysState.pendingScheduledUpdate = false;
+        xSemaphoreGive(stateMutex);
+      }
       storeLogEntry("Firmware Rollback Successful");
       server.send(200, "text/plain", "OK");
       delay(500);
@@ -3344,12 +3583,12 @@ void setup() {
     }
   }
 
-  // Disable brownout detector safely to prevent momentary I2C drop reboot
+  // Safe brownout mask
   CLEAR_PERI_REG_MASK(RTC_CNTL_BROWN_OUT_REG, RTC_CNTL_BROWN_OUT_ENA);
 
-  // Initialize FreeRTOS Task Watchdog (15s timeout)
+  // Initialize FreeRTOS Task Watchdog (20s timeout)
   const esp_task_wdt_config_t wdt_config = {
-    .timeout_ms = 15000,
+    .timeout_ms = 20000,
     .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
     .trigger_panic = true
   };
@@ -3382,6 +3621,7 @@ void setup() {
   sensorMutex = xSemaphoreCreateMutex();
   logMutex = xSemaphoreCreateMutex();
   littleFsMutex = xSemaphoreCreateMutex();
+  configMutex = xSemaphoreCreateMutex();
 
   // EEPROM & Settings
   EEPROM.begin(EEPROM_SIZE);
@@ -3396,9 +3636,6 @@ void setup() {
   loadDockerConfig();
   loadThemeConfig();
   loadAuthConfig();
-
-  schedules.reserve(MAX_SCHEDULES);
-  temporarySchedules.reserve(6);
 
   // Mount LittleFS
   if (!LittleFS.begin(true)) {
@@ -3421,17 +3658,17 @@ void setup() {
   if (wifiConfig.magic == 0xA1 && strlen(wifiConfig.ssid) > 0) {
     WiFi.begin(wifiConfig.ssid, wifiConfig.password);
     unsigned long wifiStartTime = millis();
-    while (millis() - wifiStartTime < 20000) {
+    while (millis() - wifiStartTime < 10000) {
       resetWatchdog();
       if (WiFi.status() == WL_CONNECTED) {
         storeLogEntry("Connected to WiFi");
-        attemptTimeSync();
+        attemptTimeSyncNonBlocking();
         break;
       }
-      delay(500);
+      delay(200);
     }
     if (WiFi.status() != WL_CONNECTED) {
-      storeLogEntry("WiFi connection failed.");
+      storeLogEntry("WiFi connecting in background...");
       sysState.activeErrors |= ERR_WIFI;
     }
   } else {
@@ -3442,20 +3679,9 @@ void setup() {
   sensors.begin();
   sensors.setWaitForConversion(false);
   externalSensors.begin();
-  tempTemperature();
 
-  // I2C Bus Clean & Init
-  pinMode(OLED_SDA, INPUT_PULLUP);
-  pinMode(OLED_SCL, OUTPUT);
-  for (int i = 0; i < 9; i++) {
-    digitalWrite(OLED_SCL, LOW);
-    delayMicroseconds(5);
-    digitalWrite(OLED_SCL, HIGH);
-    delayMicroseconds(5);
-  }
-  Wire.begin(OLED_SDA, OLED_SCL);
-  Wire.setTimeOut(100);
-  Wire.setClock(100000);  // 100 kHz standard mode
+  // I2C Bus Clean & Init with Fast Mode 400kHz
+  recoverI2CBus();
 
   // OLED Init
   if (!display.begin(0x3C, true)) {
@@ -3474,27 +3700,24 @@ void setup() {
     sysState.rtcAvailable = false;
   } else {
     sysState.rtcAvailable = true;
-    if (rtc.isrunning()) {
-      DateTime now = rtc.now();
-      if (now.year() >= 2000) {
-        struct timeval tv;
-        tv.tv_sec = (time_t)(now.unixtime() - gmtOffset_sec);
-        tv.tv_usec = 0;
-        settimeofday(&tv, nullptr);
-        configTime(gmtOffset_sec, daylightOffset_sec, "");
+    syncFromRTC();
+  }
 
-        sysState.validTimeSync = true;
-        sysState.validDateSync = true;
-        char buf[64];
-        snprintf(buf, sizeof(buf), "Time loaded from DS1307: %02d/%02d/%04d %02d:%02d:%02d",
-                 now.day(), now.month(), now.year(), now.hour(), now.minute(), now.second());
-        storeLogEntry(buf);
-      } else {
-        storeLogEntry("DS1307 time invalid (year < 2000), awaiting NTP sync.");
-      }
-    } else {
-      storeLogEntry("DS1307 not running (battery dead?), awaiting NTP sync.");
-    }
+  // Initial sensor conversion wait to avoid 85.0°C scratchpad read
+  sensors.requestTemperatures();
+  delay(750);
+  float initialTemp = sensors.getTempCByIndex(0);
+  if (initialTemp != DEVICE_DISCONNECTED_C && initialTemp > -50.0f && initialTemp < 110.0f && initialTemp != 85.0f) {
+    sysState.waterTemp = initialTemp + sensorCalibration.internalOffset;
+    sysState.internalRaw = initialTemp;
+  }
+  float initialExt = externalSensors.readTemperature();
+  float initialHum = externalSensors.readHumidity();
+  if (!isnan(initialExt) && !isnan(initialHum)) {
+    sysState.externalTemp = initialExt + sensorCalibration.externalOffset;
+    sysState.externalHumidity = initialHum + sensorCalibration.externalHumidityOffset;
+    sysState.externalRaw = initialExt;
+    sysState.externalHumRaw = initialHum;
   }
 
   // Register WebServer routes
@@ -3571,14 +3794,17 @@ void setup() {
     server.send(404, "text/plain", "Not Found");
   });
 
-  // OTA firmware upload
+  // OTA firmware upload with safe-mode isolation
   server.on(
     "/update", HTTP_POST, []() {
       server.sendHeader("Connection", "close");
       server.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK");
       if (!Update.hasError()) {
         if (server.hasArg("schedule") && server.arg("schedule") == "true") {
-          sysState.pendingScheduledUpdate = true;
+          if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            sysState.pendingScheduledUpdate = true;
+            xSemaphoreGive(stateMutex);
+          }
           storeLogEntry("Firmware update scheduled for midnight");
         } else {
           flushLogsToFs();
@@ -3591,6 +3817,10 @@ void setup() {
     []() {
       HTTPUpload& upload = server.upload();
       if (upload.status == UPLOAD_FILE_START) {
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sysState.otaInProgress = true;
+          xSemaphoreGive(stateMutex);
+        }
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           char errBuf[64];
           snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
@@ -3612,12 +3842,16 @@ void setup() {
           snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
           storeLogEntry(errBuf);
         }
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sysState.otaInProgress = false;
+          xSemaphoreGive(stateMutex);
+        }
       }
     });
 
   server.begin();
 
-  // Collector API server
+  // Collector API server (Port 82)
   apiServer.on("/api/status", HTTP_GET, handleApiStatus);
   apiServer.on("/api/logs", HTTP_GET, handleApiLogs);
   apiServer.on("/api/ping", HTTP_GET, handleApiPing);
@@ -3629,39 +3863,38 @@ void setup() {
   webSocket.onEvent(webSocketEvent);
 
   // Pin FreeRTOS tasks to cores cleanly:
-  // Core 0: Network background task (DNS, API server, non-blocking sensor poll, email dispatch)
+  // Core 0: Sensor polling, AP DNS, RTC sync, Email worker
   xTaskCreatePinnedToCore(
-    networkLoop,
-    "networkTask",
-    12288,
+    sensorAndBackgroundLoop,
+    "sensorTask",
+    8192,
     NULL,
     1,
-    &networkTask,
+    &sensorTaskHandle,
     0);
 
-  // Core 1: Control task (WebServer, WebSockets, Schedules, Switches, Feeding Mode)
+  // Core 1: User WebServer, Collector ApiServer, WebSockets, Schedules, Switches, OLED
   xTaskCreatePinnedToCore(
-    mainLoop,
-    "mainTask",
-    12288,
+    mainControlLoop,
+    "controlTask",
+    10240,
     NULL,
     1,
-    &controlTask,
+    &controlTaskHandle,
     1);
 }
 
-// Unused Arduino loop
+// Unused Arduino default loop
 void loop() {
   esp_task_wdt_delete(NULL);
   vTaskDelete(NULL);
 }
 
-// --- Core 0: Network & Sensor Worker Loop ---
-void networkLoop(void* parameter) {
+// --- Core 0: Sensor & Background Worker Loop ---
+void sensorAndBackgroundLoop(void* parameter) {
   esp_task_wdt_add(NULL);
   unsigned long lastEmailAttempt = 0;
   const unsigned long EMAIL_RETRY_INTERVAL = 30000;
-  unsigned long lastOledScheduleCheck = 0;
   unsigned long lastFsFlush = 0;
 
   for (;;) {
@@ -3671,21 +3904,21 @@ void networkLoop(void* parameter) {
       bootCrashCount = 0;
     }
 
-    if (sysState.isApActive) {
+    // Process AP DNS requests
+    bool apActive = false;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      apActive = sysState.isApActive;
+      xSemaphoreGive(stateMutex);
+    }
+    if (apActive) {
       dnsServer.processNextRequest();
     }
 
-    apiServer.handleClient();
+    // Non-blocking sensor polling
     pollSensorsNonBlocking();
 
-    // OLED display schedule check (every 10s)
-    if (millis() - lastOledScheduleCheck >= 10000) {
-      applyOledSchedule();
-      lastOledScheduleCheck = millis();
-    }
-
-    // Flush dirty logs to LittleFS periodically (every 15s)
-    if (millis() - lastFsFlush >= 15000) {
+    // Periodic LittleFS log flush (every 60s if dirty)
+    if (millis() - lastFsFlush >= 60000) {
       flushLogsToFs();
       lastFsFlush = millis();
     }
@@ -3693,43 +3926,57 @@ void networkLoop(void* parameter) {
     // WiFi Reconnection Management
     if (WiFi.status() != WL_CONNECTED) {
       pendingApShutdown = false;
-      if (!(sysState.activeErrors & ERR_WIFI) && !(sysState.acknowledgedErrors & ERR_WIFI)) {
-        storeLogEntry("WiFi disconnected");
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      uint16_t curActiveErr = 0, curAckErr = 0;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        curActiveErr = sysState.activeErrors;
+        curAckErr = sysState.acknowledgedErrors;
+        if (!(curActiveErr & ERR_WIFI) && !(curAckErr & ERR_WIFI)) {
           sysState.activeErrors |= ERR_WIFI;
-          xSemaphoreGive(stateMutex);
         }
+        xSemaphoreGive(stateMutex);
       }
 
-      if (!sysState.isApActive) {
+      if (!(curActiveErr & ERR_WIFI) && !(curAckErr & ERR_WIFI)) {
+        storeLogEntry("WiFi disconnected");
+      }
+
+      if (!apActive) {
         WiFi.mode(WIFI_AP_STA);
         WiFi.setSleep(false);
         const char* curApSsid = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
         const char* curApPw = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
         WiFi.softAP(curApSsid, curApPw);
-        sysState.isApActive = true;
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sysState.isApActive = true;
+          xSemaphoreGive(stateMutex);
+        }
         dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
         storeLogEntry("Fallback AP started");
       }
 
       if (millis() - lastWifiConnectAttempt >= WIFI_RECONNECT_INTERVAL) {
-        if (!Update.isRunning() && strlen(wifiConfig.ssid) > 0) {
+        bool otaActive = false;
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          otaActive = sysState.otaInProgress;
+          xSemaphoreGive(stateMutex);
+        }
+        if (!otaActive && strlen(wifiConfig.ssid) > 0) {
           WiFi.disconnect();
           WiFi.begin(wifiConfig.ssid, wifiConfig.password);
         }
         lastWifiConnectAttempt = millis();
       }
     } else {
-      if ((sysState.activeErrors & ERR_WIFI) || (sysState.acknowledgedErrors & ERR_WIFI)) {
-        storeLogEntry("WiFi reconnected");
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if ((sysState.activeErrors & ERR_WIFI) || (sysState.acknowledgedErrors & ERR_WIFI)) {
           sysState.activeErrors &= ~ERR_WIFI;
           sysState.acknowledgedErrors &= ~ERR_WIFI;
-          xSemaphoreGive(stateMutex);
+          storeLogEntry("WiFi reconnected");
         }
+        xSemaphoreGive(stateMutex);
       }
 
-      if (sysState.isApActive) {
+      if (apActive) {
         if (!pendingApShutdown) {
           pendingApShutdown = true;
           apShutdownTime = millis() + 15000;
@@ -3737,7 +3984,10 @@ void networkLoop(void* parameter) {
           WiFi.softAPdisconnect(true);
           WiFi.mode(WIFI_STA);
           WiFi.setSleep(false);
-          sysState.isApActive = false;
+          if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            sysState.isApActive = false;
+            xSemaphoreGive(stateMutex);
+          }
           pendingApShutdown = false;
           dnsServer.stop();
           storeLogEntry("Fallback AP stopped");
@@ -3745,16 +3995,26 @@ void networkLoop(void* parameter) {
       }
     }
 
-    // NTP Retry
-    if (!sysState.validTimeSync) {
+    // NTP Retry & Hourly RTC drift sync
+    bool timeSynced = false;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      timeSynced = sysState.validTimeSync;
+      xSemaphoreGive(stateMutex);
+    }
+
+    if (!timeSynced) {
       if (millis() - lastNtpRetry >= NTP_RETRY_INTERVAL) {
         lastNtpRetry = millis();
-        attemptTimeSync();
-        resetWatchdog();
+        attemptTimeSyncNonBlocking();
+      }
+    } else {
+      if (millis() - lastRtcSyncCheck >= RTC_SYNC_INTERVAL) {
+        lastRtcSyncCheck = millis();
+        syncFromRTC();
       }
     }
 
-    // Email Dispatch (Non-blocking intervals)
+    // Email Dispatch (Non-blocking queue execution)
     unsigned long currentTime = millis();
     if (!startupemail && (currentTime - lastEmailAttempt > EMAIL_RETRY_INTERVAL)) {
       lastEmailAttempt = currentTime;
@@ -3772,19 +4032,27 @@ void networkLoop(void* parameter) {
       pointemail = false;
     }
 
-    vTaskDelay(pdMS_TO_TICKS(5));
+    if (emailRequestPending && (currentTime - lastEmailAttempt > EMAIL_RETRY_INTERVAL)) {
+      lastEmailAttempt = currentTime;
+      emailRequestPending = false;
+      sendEmailWithLogs(pendingEmailTrigger);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
-// --- Core 1: Control & UI Loop ---
-void mainLoop(void* parameter) {
+// --- Core 1: Control, Networking & UI Loop ---
+void mainControlLoop(void* parameter) {
   esp_task_wdt_add(NULL);
   unsigned long lastLEDUpdate = 0;
   unsigned long lastSecondCheck = 0;
   unsigned long lastOledBlinkTime = 0;
+  unsigned long lastOledScheduleCheck = 0;
 
   for (;;) {
     server.handleClient();
+    apiServer.handleClient();
     webSocket.loop();
     resetWatchdog();
 
@@ -3818,14 +4086,22 @@ void mainLoop(void* parameter) {
 
     // Check OLED blink state for active sensor errors (every 500ms)
     if (millis() - lastOledBlinkTime >= 500) {
-      if ((sysState.activeErrors & ERR_TEMP_INT) || (sysState.activeErrors & ERR_TEMP_EXT)) {
-        sysState.oledBlinkState = !sysState.oledBlinkState;
+      uint16_t activeErr = 0;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        activeErr = sysState.activeErrors;
+        xSemaphoreGive(stateMutex);
+      }
+      if ((activeErr & ERR_TEMP_INT) || (activeErr & ERR_TEMP_EXT)) {
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          sysState.oledBlinkState = !sysState.oledBlinkState;
+          xSemaphoreGive(stateMutex);
+        }
         updateOLED(false);
       }
       lastOledBlinkTime = millis();
     }
 
-    // Perform requested OLED update
+    // Perform requested OLED update on Core 1
     if (oledUpdatePending) {
       oledUpdatePending = false;
       updateOLED(false);
@@ -3837,8 +4113,22 @@ void mainLoop(void* parameter) {
       broadcastRelayStates();
     }
 
+    // Check OLED operating schedule (every 10s)
+    if (millis() - lastOledScheduleCheck >= 10000) {
+      applyOledSchedule();
+      lastOledScheduleCheck = millis();
+    }
+
     // Feeding Mode Countdown Check
-    if (sysState.feedingModeActive && millis() >= sysState.feedingModeEndTime) {
+    bool feedingActive = false;
+    unsigned long feedingEnd = 0;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      feedingActive = sysState.feedingModeActive;
+      feedingEnd = sysState.feedingModeEndTime;
+      xSemaphoreGive(stateMutex);
+    }
+
+    if (feedingActive && millis() >= feedingEnd) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         sysState.feedingModeActive = false;
         xSemaphoreGive(stateMutex);
@@ -3852,7 +4142,13 @@ void mainLoop(void* parameter) {
     if (millis() - lastSecondCheck >= 1000) {
       lastSecondCheck = millis();
 
-      if (sysState.validTimeSync) {
+      bool timeSync = false;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        timeSync = sysState.validTimeSync;
+        xSemaphoreGive(stateMutex);
+      }
+
+      if (timeSync) {
         checkSchedules();
         checkTemporarySchedules();
 
@@ -3885,10 +4181,16 @@ void mainLoop(void* parameter) {
             last90MinCheck = 0;
 
             if (WiFi.status() == WL_CONNECTED) {
-              attemptTimeSync();
+              attemptTimeSyncNonBlocking();
             }
 
-            if (sysState.pendingScheduledUpdate) {
+            bool schedUpdate = false;
+            if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+              schedUpdate = sysState.pendingScheduledUpdate;
+              xSemaphoreGive(stateMutex);
+            }
+
+            if (schedUpdate) {
               storeLogEntry("Executing scheduled firmware switch...");
               flushLogsToFs();
               delay(1000);
@@ -3899,7 +4201,9 @@ void mainLoop(void* parameter) {
 
           // Auto-Reboot Check
           if (autoRebootConfig.enabled && millis() > 60000) {
-            if (autoRebootConfig.days[timeinfo.tm_wday] && timeinfo.tm_hour == autoRebootConfig.hour && timeinfo.tm_min == autoRebootConfig.minute) {
+            if (autoRebootConfig.days[timeinfo.tm_wday] &&
+                timeinfo.tm_hour == autoRebootConfig.hour &&
+                timeinfo.tm_min == autoRebootConfig.minute) {
               if (lastRebootCheckDay != timeinfo.tm_mday) {
                 storeLogEntry("Scheduled Auto-Reboot triggering...");
                 flushLogsToFs();
@@ -3913,14 +4217,14 @@ void mainLoop(void* parameter) {
           }
         }
       }
-    }
 
-    // Startup Schedule Reconciliation
-    if (!hasLaunchedSchedules && sysState.validTimeSync) {
-      checkScheduleslaunch();
-      storeLogEntry("Startup Schedule Check Success");
-      hasLaunchedSchedules = true;
-      startupemail = false;
+      // Startup Schedule Reconciliation
+      if (!hasLaunchedSchedules && timeSync) {
+        checkScheduleslaunch();
+        storeLogEntry("Startup Schedule Check Success");
+        hasLaunchedSchedules = true;
+        startupemail = false;
+      }
     }
 
     vTaskDelay(pdMS_TO_TICKS(2));
