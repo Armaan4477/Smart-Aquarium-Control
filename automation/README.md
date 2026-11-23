@@ -76,7 +76,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
    - `ArduinoJson`, `EEPROM`, `LittleFS`, `WiFiClientSecure`
    - `ReadyMail` (for SMTP emails)
    - `OneWire`, `DallasTemperature`
-   - `DHT sensor library`, `Adafruit Unified Sensor`
+   - `DHT sensor library for ESPx` (`DHTesp`)
    - `TimeLib`, `Ticker`, `RTClib` (for DS1307 RTC)
    - `Adafruit GFX Library`, `Adafruit SH110X` (for OLED)
    - `Update` (for OTA updates)

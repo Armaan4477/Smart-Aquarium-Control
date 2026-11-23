@@ -15,7 +15,7 @@
 #include <ReadyMail.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <DHT.h>
+#include <DHTesp.h>
 #include <time.h>
 #include <Wire.h>
 #include "soc/soc.h"
@@ -26,8 +26,8 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.7.0"
-#define FIRMWARE_DATE "20/11/2026"
+#define FIRMWARE_VERSION "V20.8.0"
+#define FIRMWARE_DATE "23/11/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
@@ -60,7 +60,6 @@ const int switch2Pin = 32;   // Physical Switch 2
 const int errorLEDPin = 4;   // Status / Error NeoPixel
 #define ONE_WIRE_BUS 26      // DS18B20 Water Temperature
 #define EXTERNAL_DHT_PIN 27  // DHT22 Ambient Temperature / Humidity
-#define EXTERNAL_DHT_TYPE DHT22
 #define OLED_SDA 21          // I2C SDA (OLED & DS1307)
 #define OLED_SCL 22          // I2C SCL (OLED & DS1307)
 #define SCREEN_WIDTH 128
@@ -121,7 +120,7 @@ RTC_DS1307 rtc;
 Adafruit_NeoPixel errorLED(1, errorLEDPin, NEO_GRB + NEO_KHZ800);
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
-DHT externalSensors(EXTERNAL_DHT_PIN, EXTERNAL_DHT_TYPE);
+DHTesp externalSensors;
 const byte DNS_PORT = 53;
 DNSServer dnsServer;
 WebServer server(80);
@@ -1635,14 +1634,23 @@ void pollSensorsNonBlocking() {
   if (now - lastExternalTempPoll >= 60000) {
     float tempC = NAN;
     float hum = NAN;
+    bool readSuccess = false;
+
     if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      tempC = externalSensors.readTemperature();
-      hum = externalSensors.readHumidity();
+      TempAndHumidity dhtData = externalSensors.getTempAndHumidity();
+      if (externalSensors.getStatus() == DHTesp::ERROR_NONE &&
+          !isnan(dhtData.temperature) && !isnan(dhtData.humidity) &&
+          dhtData.temperature >= -40.0f && dhtData.temperature <= 80.0f &&
+          dhtData.humidity >= 0.0f && dhtData.humidity <= 100.0f) {
+        tempC = dhtData.temperature;
+        hum = dhtData.humidity;
+        readSuccess = true;
+      }
       xSemaphoreGive(sensorMutex);
     }
     lastExternalTempPoll = millis();
 
-    if (!isnan(tempC) && !isnan(hum)) {
+    if (readSuccess) {
       float calTemp = tempC + sensorCalibration.externalOffset;
       float calHum = hum + sensorCalibration.externalHumidityOffset;
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1692,8 +1700,16 @@ void pollSensorsNonBlocking() {
 void tempTemperature() {
   if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     float tempC = sensors.getTempCByIndex(0);
-    float externalTempC = externalSensors.readTemperature();
-    float hum = externalSensors.readHumidity();
+    TempAndHumidity dhtData = externalSensors.getTempAndHumidity();
+    float externalTempC = NAN;
+    float hum = NAN;
+    if (externalSensors.getStatus() == DHTesp::ERROR_NONE &&
+        !isnan(dhtData.temperature) && !isnan(dhtData.humidity) &&
+        dhtData.temperature >= -40.0f && dhtData.temperature <= 80.0f &&
+        dhtData.humidity >= 0.0f && dhtData.humidity <= 100.0f) {
+      externalTempC = dhtData.temperature;
+      hum = dhtData.humidity;
+    }
     xSemaphoreGive(sensorMutex);
 
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -3678,7 +3694,7 @@ void setup() {
   // Sensors Setup
   sensors.begin();
   sensors.setWaitForConversion(false);
-  externalSensors.begin();
+  externalSensors.setup(EXTERNAL_DHT_PIN, DHTesp::DHT22);
 
   // I2C Bus Clean & Init with Fast Mode 400kHz
   recoverI2CBus();
@@ -3711,13 +3727,15 @@ void setup() {
     sysState.waterTemp = initialTemp + sensorCalibration.internalOffset;
     sysState.internalRaw = initialTemp;
   }
-  float initialExt = externalSensors.readTemperature();
-  float initialHum = externalSensors.readHumidity();
-  if (!isnan(initialExt) && !isnan(initialHum)) {
-    sysState.externalTemp = initialExt + sensorCalibration.externalOffset;
-    sysState.externalHumidity = initialHum + sensorCalibration.externalHumidityOffset;
-    sysState.externalRaw = initialExt;
-    sysState.externalHumRaw = initialHum;
+  TempAndHumidity initialDht = externalSensors.getTempAndHumidity();
+  if (externalSensors.getStatus() == DHTesp::ERROR_NONE &&
+      !isnan(initialDht.temperature) && !isnan(initialDht.humidity) &&
+      initialDht.temperature >= -40.0f && initialDht.temperature <= 80.0f &&
+      initialDht.humidity >= 0.0f && initialDht.humidity <= 100.0f) {
+    sysState.externalTemp = initialDht.temperature + sensorCalibration.externalOffset;
+    sysState.externalHumidity = initialDht.humidity + sensorCalibration.externalHumidityOffset;
+    sysState.externalRaw = initialDht.temperature;
+    sysState.externalHumRaw = initialDht.humidity;
   }
 
   // Register WebServer routes
