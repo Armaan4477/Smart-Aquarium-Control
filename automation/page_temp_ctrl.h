@@ -12,7 +12,7 @@ const char tempctrl[] PROGMEM = R"html(
     <link rel="shortcut icon" type="image/png" href="/favicon.png">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Sensor Calibration</title>
+    <title>Sensor Control</title>
     <style>
         :root {
             --primary-color: #1976D2;
@@ -49,7 +49,8 @@ const char tempctrl[] PROGMEM = R"html(
 
         /* Dark Mode Overrides for Hardcoded Colors */
         [data-theme="dark"] .temperature-item,
-        [data-theme="dark"] .raw-data-item {
+        [data-theme="dark"] .raw-data-item,
+        [data-theme="dark"] .calibration-item {
             background-color: #2C2C2C !important;
         }
 
@@ -240,9 +241,36 @@ const char tempctrl[] PROGMEM = R"html(
 
         .calibration-grid {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
+            grid-template-columns: repeat(2, 1fr);
             gap: 20px;
             margin-bottom: 20px;
+        }
+
+        .calibration-item {
+            background-color: #f8f9fa;
+            padding: 15px;
+            border-radius: var(--border-radius);
+        }
+
+        .toggle-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+
+        .toggle-row label {
+            margin-bottom: 0;
+            cursor: pointer;
+            user-select: none;
+            font-weight: 600;
+        }
+
+        .toggle-row input[type="checkbox"] {
+            width: 18px;
+            height: 18px;
+            accent-color: var(--primary-color);
+            cursor: pointer;
         }
 
         .calibration-item label {
@@ -301,7 +329,7 @@ const char tempctrl[] PROGMEM = R"html(
 
         .raw-data-grid {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
+            grid-template-columns: repeat(2, 1fr);
             gap: 20px;
             margin-bottom: 20px;
         }
@@ -503,8 +531,8 @@ const char tempctrl[] PROGMEM = R"html(
 </head>
 <body>
     <header>
-        <h1>Sensor Calibration</h1>
-        <p>Manage sensor's calibration</p>
+        <h1>Sensor Control</h1>
+        <p>Enable, disable, and calibrate temperature sensors</p>
     </header>
     <div class="container">
         <div class="header-actions">
@@ -522,37 +550,36 @@ const char tempctrl[] PROGMEM = R"html(
                     <div class="raw-data-label">Ambient Sensor (Raw)</div>
                     <div class="raw-data-value" id="external-raw-temp">--</div>
                 </div>
-                <div class="raw-data-item external">
-                    <div class="raw-data-label">Ambient Humidity (Raw)</div>
-                    <div class="raw-data-value" id="external-raw-hum">--</div>
-                </div>
             </div>
         </div>
 
         <div class="calibration-section">
-            <h3>Sensor Calibration</h3>
+            <h3>Sensor Control</h3>
             <div class="calibration-note">
-                Calibration allows you to adjust sensor readings to match a reference thermometer. 
-                Positive values increase the reading, negative values decrease it. Range: -10.00°C to +10.00°C
+                Enable or disable individual sensors (to suppress errors when a sensor is disconnected) and adjust calibration offsets to match a reference thermometer (-10.00°C to +10.00°C).
             </div>
             
             <div class="calibration-grid">
                 <div class="calibration-item">
+                    <div class="toggle-row">
+                        <input type="checkbox" id="internal-enabled" checked>
+                        <label for="internal-enabled">Enable Water Sensor</label>
+                    </div>
                     <label for="internal-calibration">Water Sensor Offset (°C):</label>
                     <input type="number" id="internal-calibration" min="-10" max="10" step="0.01" value="0.00">
                 </div>
                 <div class="calibration-item">
+                    <div class="toggle-row">
+                        <input type="checkbox" id="external-enabled" checked>
+                        <label for="external-enabled">Enable Ambient Sensor</label>
+                    </div>
                     <label for="external-calibration">Ambient Sensor Offset (°C):</label>
                     <input type="number" id="external-calibration" min="-10" max="10" step="0.01" value="0.00">
-                </div>
-                <div class="calibration-item">
-                    <label for="external-hum-calibration">Ambient Hum Offset (%):</label>
-                    <input type="number" id="external-hum-calibration" min="-100" max="100" step="0.01" value="0.00">
                 </div>
             </div>
             
             <div class="temp-buttons">
-                <button class="calibration-save-button" id="save-calibration-settings" onclick="saveCalibrationSettings()">Save Calibration</button>
+                <button class="calibration-save-button" id="save-calibration-settings" onclick="saveCalibrationSettings()">Save Sensor Settings</button>
             </div>
         </div>
     </div>
@@ -568,6 +595,17 @@ const char tempctrl[] PROGMEM = R"html(
         let socket = new WebSocket('ws://' + window.location.hostname + ':81/');
         let userChangedCalibration = false;
         let lastSavedCalibration = {};
+        let currentInternalEnabled = true;
+        let currentExternalEnabled = true;
+
+        function updateRawDisplayState() {
+            if (!currentInternalEnabled) {
+                document.getElementById('internal-raw-temp').textContent = 'Disabled';
+            }
+            if (!currentExternalEnabled) {
+                document.getElementById('external-raw-temp').textContent = 'Disabled';
+            }
+        }
 
         socket.onopen = () => {
             console.log('WebSocket connected');
@@ -577,12 +615,15 @@ const char tempctrl[] PROGMEM = R"html(
         socket.onmessage = (event) => {
             try {
                 let data = JSON.parse(event.data);
-                if (data.internalRawTemp !== undefined) {
+                if (data.internalEnabled !== undefined) currentInternalEnabled = data.internalEnabled;
+                if (data.externalEnabled !== undefined) currentExternalEnabled = data.externalEnabled;
+                if (data.internalRawTemp !== undefined && currentInternalEnabled) {
                     document.getElementById('internal-raw-temp').textContent = data.internalRawTemp.toFixed(2) + ' °C';
                 }
-                if (data.externalRawTemp !== undefined) {
+                if (data.externalRawTemp !== undefined && currentExternalEnabled) {
                     document.getElementById('external-raw-temp').textContent = data.externalRawTemp.toFixed(2) + ' °C';
                 }
+                updateRawDisplayState();
             } catch (e) {
                 console.error('WebSocket error:', e);
             }
@@ -603,12 +644,14 @@ const char tempctrl[] PROGMEM = R"html(
         function checkForCalibrationChanges() {
             const currentInternal = parseFloat(document.getElementById('internal-calibration').value);
             const currentExternal = parseFloat(document.getElementById('external-calibration').value);
-            const currentExternalHum = parseFloat(document.getElementById('external-hum-calibration').value);
+            const currentIntEn = document.getElementById('internal-enabled').checked;
+            const currentExtEn = document.getElementById('external-enabled').checked;
             
             const hasChanges = (
                 Math.abs(currentInternal - lastSavedCalibration.internalOffset) > 0.001 ||
                 Math.abs(currentExternal - lastSavedCalibration.externalOffset) > 0.001 ||
-                Math.abs(currentExternalHum - (lastSavedCalibration.externalHumidityOffset || 0)) > 0.001
+                currentIntEn !== lastSavedCalibration.internalEnabled ||
+                currentExtEn !== lastSavedCalibration.externalEnabled
             );
             
             userChangedCalibration = hasChanges;
@@ -625,7 +668,7 @@ const char tempctrl[] PROGMEM = R"html(
                 calibrationSection.classList.add('changed-indicator');
             } else {
                 saveButton.classList.remove('changes-pending');
-                saveButton.textContent = 'Save Calibration';
+                saveButton.textContent = 'Save Sensor Settings';
                 calibrationSection.classList.remove('changed-indicator');
             }
         }
@@ -634,41 +677,49 @@ const char tempctrl[] PROGMEM = R"html(
             fetch('/calibration/settings')
                 .then(response => response.json())
                 .then(data => {
+                    const intEn = data.internalEnabled !== undefined ? data.internalEnabled : true;
+                    const extEn = data.externalEnabled !== undefined ? data.externalEnabled : true;
+                    currentInternalEnabled = intEn;
+                    currentExternalEnabled = extEn;
+                    updateRawDisplayState();
+
                     // Only update if user hasn't made changes
                     if (!userChangedCalibration) {
                         document.getElementById('internal-calibration').value = data.internalOffset.toFixed(2);
                         document.getElementById('external-calibration').value = data.externalOffset.toFixed(2);
-                        if (data.externalHumidityOffset !== undefined) {
-                            document.getElementById('external-hum-calibration').value = data.externalHumidityOffset.toFixed(2);
-                        }
+                        document.getElementById('internal-enabled').checked = intEn;
+                        document.getElementById('external-enabled').checked = extEn;
                     }
                     
                     // Always update the saved state
                     lastSavedCalibration = {
                         internalOffset: data.internalOffset,
                         externalOffset: data.externalOffset,
-                        externalHumidityOffset: data.externalHumidityOffset || 0
+                        internalEnabled: intEn,
+                        externalEnabled: extEn
                     };
                 })
                 .catch(error => {
-                    console.error('Error loading calibration settings:', error);
+                    console.error('Error loading sensor settings:', error);
                 });
         }
 
         function saveCalibrationSettings() {
             const internalOffset = parseFloat(document.getElementById('internal-calibration').value);
             const externalOffset = parseFloat(document.getElementById('external-calibration').value);
-            const externalHumOffset = parseFloat(document.getElementById('external-hum-calibration').value);
+            const internalEnabled = document.getElementById('internal-enabled').checked;
+            const externalEnabled = document.getElementById('external-enabled').checked;
             
-            if (internalOffset < -10 || internalOffset > 10 || externalOffset < -10 || externalOffset > 10 || externalHumOffset < -100 || externalHumOffset > 100) {
-                showToast('Calibration offsets out of bounds!', 'error');
+            if (isNaN(internalOffset) || isNaN(externalOffset) || internalOffset < -10 || internalOffset > 10 || externalOffset < -10 || externalOffset > 10) {
+                showToast('Calibration offsets must be between -10°C and +10°C!', 'error');
                 return;
             }
             
             const settings = {
                 internalOffset: internalOffset,
                 externalOffset: externalOffset,
-                externalHumidityOffset: externalHumOffset
+                internalEnabled: internalEnabled,
+                externalEnabled: externalEnabled
             };
             
             fetch('/calibration/save', {
@@ -688,15 +739,19 @@ const char tempctrl[] PROGMEM = R"html(
                 return response.json();
             })
             .then(data => {
-                showToast('Calibration settings saved successfully!', 'success');
+                showToast('Sensor settings saved successfully!', 'success');
                 // Update saved state and reset change tracking
                 lastSavedCalibration = { ...settings };
+                currentInternalEnabled = internalEnabled;
+                currentExternalEnabled = externalEnabled;
                 userChangedCalibration = false;
                 updateCalibrationUI();
+                updateRawDisplayState();
                 loadCalibrationSettings();
+                loadRawSensorData();
             })
             .catch(error => {
-                showToast('Failed to save calibration: ' + error.message, 'error');
+                showToast('Failed to save sensor settings: ' + error.message, 'error');
             });
         }
 
@@ -704,15 +759,15 @@ const char tempctrl[] PROGMEM = R"html(
             fetch('/temperature/raw')
                 .then(response => response.json())
                 .then(data => {
-                    if (data.internalRaw !== undefined) {
+                    if (data.internalEnabled !== undefined) currentInternalEnabled = data.internalEnabled;
+                    if (data.externalEnabled !== undefined) currentExternalEnabled = data.externalEnabled;
+                    if (data.internalRaw !== undefined && currentInternalEnabled) {
                         document.getElementById('internal-raw-temp').textContent = data.internalRaw.toFixed(2) + ' °C';
                     }
-                    if (data.externalRaw !== undefined) {
+                    if (data.externalRaw !== undefined && currentExternalEnabled) {
                         document.getElementById('external-raw-temp').textContent = data.externalRaw.toFixed(2) + ' °C';
                     }
-                    if (data.externalHumRaw !== undefined) {
-                        document.getElementById('external-raw-hum').textContent = data.externalHumRaw.toFixed(2) + ' %';
-                    }
+                    updateRawDisplayState();
                 })
                 .catch(error => {
                     console.error('Error loading raw sensor data:', error);
@@ -721,6 +776,8 @@ const char tempctrl[] PROGMEM = R"html(
         
         document.getElementById('internal-calibration').addEventListener('input', checkForCalibrationChanges);
         document.getElementById('external-calibration').addEventListener('input', checkForCalibrationChanges);
+        document.getElementById('internal-enabled').addEventListener('change', checkForCalibrationChanges);
+        document.getElementById('external-enabled').addEventListener('change', checkForCalibrationChanges);
 
         // Initialize everything
         loadCalibrationSettings();

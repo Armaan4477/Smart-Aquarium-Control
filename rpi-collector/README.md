@@ -36,7 +36,7 @@ Before building or running the container, ensure the variables in [`config.py`](
 | `ESP32_PORT` | `82` | Dedicated API server port on ESP32 |
 | `ESP32_USER` | `Admin` | HTTP Basic Auth username (default unless changed in ESP32 WebUI) |
 | `ESP32_PASS` | `Admin` | HTTP Basic Auth password (default unless changed in ESP32 WebUI) |
-| `POLL_STATUS_INTERVAL` | `60` | Seconds between temperature, humidity + relay status polls |
+| `POLL_STATUS_INTERVAL` | `60` | Seconds between temperature + relay status polls |
 | `POLL_LOGS_INTERVAL` | `60` | Seconds between retrieving system logs |
 | `POLL_ERROR_INTERVAL` | `30` | Seconds between error checks & email alerts |
 | `PING_INTERVAL` | `10` | Seconds between health check pings |
@@ -84,8 +84,8 @@ Rather than hardcoding credentials into files, you can configure your email prov
 ### Granular Category Control
 
 You can also customize individual notification categories independently:
-- **Periodic Status Checks (`status_checks`)**: Dispatches a comprehensive telemetry report according to your configured interval (customizable in minutes via the Web UI, default 90 minutes) detailing water/ambient temperatures, humidity, relay runtimes, and collector health.
-- **System & Sensor Errors (`errors`)**: Sends immediate alerts if a sensor fails (DS18B20 or DHT22), an I2C communication fault occurs, or an RTC error is detected.
+- **Periodic Status Checks (`status_checks`)**: Dispatches a comprehensive telemetry report according to your configured interval (customizable in minutes via the Web UI, default 90 minutes) detailing water/ambient temperatures (or `Disabled` if a sensor is turned off on the ESP32), relay runtimes, and collector health.
+- **System & Sensor Errors (`errors`)**: Sends immediate alerts if a DS18B20 temperature sensor fails, an I2C communication fault occurs, or an RTC error is detected.
 - **ESP32 Offline / Online Alerts (`offline`)**: Alerts you when the ESP32 stops responding to health checks or recovers connectivity.
 
 *Preferences modified in the Web UI are persisted in the SQLite database (`collector_state` table) and will persist across container rebuilds and restarts.*
@@ -124,9 +124,9 @@ The collector exposes a local API for data visualization and querying. All endpo
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/temperature/latest` | Most recent reading (temps, humidity + relays + errors) |
+| `GET` | `/temperature/latest` | Most recent reading (temps + sensor enable states + relays + errors) |
 | `GET` | `/temperature?limit=N&since=ISO` | Historical readings |
-| `GET` | `/temperature/range?hours=N` | Min / max / avg temps & humidity over last N hours |
+| `GET` | `/temperature/range?hours=N` | Min / max / avg temps over last N hours |
 
 **Example response – `/temperature/latest`**
 ```json
@@ -136,7 +136,8 @@ The collector exposes a local API for data visualization and querying. All endpo
   "esp32_time": "25/05/2026 19:25:00",
   "internal_c": 26.50,
   "external_c": 24.10,
-  "external_hum": 60.5,
+  "internal_enabled": true,
+  "external_enabled": true,
   "relay1": 1,
   "relay2": 1,
   "relay3": 0,
@@ -153,7 +154,7 @@ The collector exposes a local API for data visualization and querying. All endpo
 }
 ```
 
-*Note: In the API payload, `internal_c` represents the Water Temperature, and `external_c`/`external_hum` represent the Ambient Temperature and Humidity. If a sensor is in an active error state, these values will be returned as `null` to prevent displaying stale data.*
+*Note: In the API payload, `internal_c` represents the Water Temperature, and `external_c` represents the Ambient Temperature. If a sensor is disabled or in an active error state, its temperature value is returned as `null` to prevent displaying stale data.*
 
 ### Relays, Overrides & Errors
 
@@ -188,7 +189,7 @@ The collector exposes a local API for data visualization and querying. All endpo
 ## ESP32 Integration
 
 The data collector interacts with two dedicated endpoints on the ESP32 firmware (`automation.ino`) for background data aggregation:
-- `GET /api/status`: Returns calibrated temps, humidity, relay states, override flags, error bitmasks (`active_errors`, `acknowledged_errors`) and time sync state.
+- `GET /api/status`: Returns calibrated temps, sensor enable flags (`internal_enabled`, `external_enabled`), relay states, override flags, error bitmasks (`active_errors`, `acknowledged_errors`) and time sync state.
 - `GET /api/logs`: Returns system logs.
 
 Additionally, the `/proxy/<path>` endpoint seamlessly routes all interactive WebUI features—such as firmware OTA updates, scheduled reboots, and configuration restores—directly to the ESP32. This ensures all management tasks can be performed securely through the Docker host without triggering browser CORS or Private Network Access (PNA) blocks.

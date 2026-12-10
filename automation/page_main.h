@@ -505,10 +505,6 @@ const char mainPage[] PROGMEM = R"html(
                         <span class="sensor-label">Temperature:</span>
                         <span class="temperature-value" id="externalTemperature">-- °C</span>
                     </div>
-                    <div class="sensor-row">
-                        <span class="sensor-label">Humidity:</span>
-                        <span class="temperature-value" id="externalHumidity">-- %</span>
-                    </div>
                 </div>
             </div>
         </div>
@@ -583,39 +579,45 @@ const char mainPage[] PROGMEM = R"html(
 
         let lastReceivedTemp = '--';
         let lastReceivedExtTemp = '--';
-        let lastReceivedExtHum = '--';
+        let internalSensorEnabled = true;
+        let externalSensorEnabled = true;
         let currentActiveErrors = 0;
         let currentAckErrors = 0;
 
         function updateTemperatureDisplay() {
             let tempEl = document.getElementById('temperature');
             let extTempEl = document.getElementById('externalTemperature');
-            let extHumEl = document.getElementById('externalHumidity');
             
             if (tempEl) {
                 let container = tempEl.closest('.temperature-item');
-                if ((currentActiveErrors & 4) || (currentAckErrors & 4)) { // ERR_TEMP_INT
+                if (!internalSensorEnabled) {
+                    tempEl.textContent = 'Disabled';
+                    tempEl.style.color = 'var(--text-light)';
+                    if (container) container.classList.remove('error-state');
+                } else if ((currentActiveErrors & 4) || (currentAckErrors & 4)) { // ERR_TEMP_INT
                     tempEl.textContent = '-- °C';
+                    tempEl.style.color = '';
                     if (container) container.classList.add('error-state');
                 } else {
                     tempEl.textContent = lastReceivedTemp + ' °C';
+                    tempEl.style.color = '';
                     if (container) container.classList.remove('error-state');
                 }
             }
             if (extTempEl) {
                 let extContainer = extTempEl.closest('.temperature-item');
-                if ((currentActiveErrors & 8) || (currentAckErrors & 8)) { // ERR_TEMP_EXT
+                if (!externalSensorEnabled) {
+                    extTempEl.textContent = 'Disabled';
+                    extTempEl.style.color = 'var(--text-light)';
+                    if (extContainer) extContainer.classList.remove('error-state');
+                } else if ((currentActiveErrors & 8) || (currentAckErrors & 8)) { // ERR_TEMP_EXT
                     extTempEl.textContent = '-- °C';
+                    extTempEl.style.color = '';
                     if (extContainer) extContainer.classList.add('error-state');
-                    if (extHumEl) {
-                        extHumEl.textContent = '-- %';
-                    }
                 } else {
                     extTempEl.textContent = lastReceivedExtTemp + ' °C';
+                    extTempEl.style.color = '';
                     if (extContainer) extContainer.classList.remove('error-state');
-                    if (extHumEl) {
-                        extHumEl.textContent = lastReceivedExtHum + ' %';
-                    }
                 }
             }
         }
@@ -697,14 +699,17 @@ const char mainPage[] PROGMEM = R"html(
                         relayStates[3] = data.relay3;
                         updateButtonStyle(3);
                     }
+                    if (data.internalEnabled !== undefined) {
+                        internalSensorEnabled = data.internalEnabled;
+                    }
+                    if (data.externalEnabled !== undefined) {
+                        externalSensorEnabled = data.externalEnabled;
+                    }
                     if (data.temperature !== undefined) {
                         lastReceivedTemp = data.temperature;
                     }
                     if (data.externalTemperature !== undefined) {
                         lastReceivedExtTemp = data.externalTemperature;
-                    }
-                    if (data.externalHumidity !== undefined) {
-                        lastReceivedExtHum = data.externalHumidity;
                     }
                     updateTemperatureDisplay();
                 } catch (e) {
@@ -846,14 +851,17 @@ const char mainPage[] PROGMEM = R"html(
                             updateButtonStyle(relay);
                         }
                     }
+                    if (data.internalEnabled !== undefined) {
+                        internalSensorEnabled = data.internalEnabled;
+                    }
+                    if (data.externalEnabled !== undefined) {
+                        externalSensorEnabled = data.externalEnabled;
+                    }
                     if (data.temperature !== undefined) {
                         lastReceivedTemp = data.temperature;
                     }
                     if (data.externalTemperature !== undefined) {
                         lastReceivedExtTemp = data.externalTemperature;
-                    }
-                    if (data.externalHumidity !== undefined) {
-                        lastReceivedExtHum = data.externalHumidity;
                     }
                     updateTemperatureDisplay();
                 })

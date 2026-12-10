@@ -9,7 +9,7 @@ A comprehensive, dual-component aquarium automation and monitoring system. This 
 This repository is split into two primary components:
 
 1. **[ESP32 Controller (`/automation`)](./automation/README.md)**
-   The core hardware controller built on the ESP32 platform. It handles all real-time sensor monitoring (water temperature, ambient temperature, and humidity), equipment scheduling (wave makers, lights, air pumps), physical overrides and serves the local web-based control dashboard.
+   The core hardware controller built on the ESP32 platform. It handles all real-time sensor monitoring (water temperature and ambient temperature), equipment scheduling (wave makers, lights, air pumps), physical overrides and serves the local web-based control dashboard.
 
 2. **[Raspberry Pi Collector (`/rpi-collector`)](./rpi-collector/README.md)**
    A complementary data logging service running on a Raspberry Pi via Docker. It routinely polls the ESP32 for sensor readings and system states, stores them in a local SQLite database and provides a RESTful API for historical data querying.
@@ -21,8 +21,8 @@ This repository is split into two primary components:
 - **Configuration & Firmware Management:** Built-in Backup/Restore functionality (with version validation and auto-reboot), custom NTP time synchronization paired with a robust DS1307 hardware RTC for persistent timekeeping, scheduled firmware updates, and robust Over-The-Air (OTA) update support with seamless UI state management and an automatic rollback mechanism on boot failures.
 - **Wi-Fi Provisioning System:** Built-in fallback Access Point (AP) mode for initial network setup and recovery. Features frictionless, open AP connectivity without forced captive portal redirection, allowing easy Wi-Fi configuration without hardcoding credentials.
 - **Persistent Dark Mode:** A modern, customizable Web UI with a built-in dark mode that remembers your preference.
-- **Precision Environmental Monitoring:** Dual-sensor setup for tracking water temperature, alongside ambient temperature and humidity (via DHT22).
-- **Robust Hardware Controls:** Local OLED status display and physical override switches for immediate, web-free access.
+- **Precision Environmental Monitoring:** Dual DS18B20 sensor setup for tracking water and ambient temperatures, with per-sensor enable/disable controls and software calibration offsets.
+- **Robust Hardware Controls:** Dynamic local OLED status display (50/50 split for two sensors, or automatically expanded full-screen layout when only one sensor is enabled) and physical override switches for immediate, web-free access.
 - **Historical Data Logging:** Automated data collection every 60 seconds, stored in an SQLite database for trend analysis.
 - **Reliable Alerting & Multi-Tier Email Notifications:** Features dynamic WebUI pop-ups and NeoPixel hardware status indications, paired with a multi-tiered email notification system supporting four selectable modes (**All Emails**, **Alerts Only** for critical errors and offline events, **Custom** for individual category control, or **Completely Off**), with on-demand SMTP delivery verification and automatic offline email queuing with background retry.
 - **Production-Grade Embedded Stability:** Zero-heap telemetry streaming, thread-safe FreeRTOS multi-core synchronization (`stateMutex`, `i2cMutex`), non-blocking hardware state machines (eliminating CPU freezes during light cycling and sensor reading), and an in-memory static ring buffer that eliminates flash wear and watchdog resets.

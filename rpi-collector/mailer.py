@@ -472,15 +472,19 @@ def send_email_report(trigger: str, status_data: dict) -> None:
     logs_text = "\n".join(log_entries)
 
     # ── Extract fields ──
-    now_str      = _now_str()
-    internal_c   = status_data.get("internal_c")
-    external_c   = status_data.get("external_c")
-    external_hum = status_data.get("external_hum")
-    active_errs  = int(status_data.get("active_errors", 0))
+    now_str     = _now_str()
+    internal_c  = status_data.get("internal_c")
+    external_c  = status_data.get("external_c")
+    int_enabled = bool(status_data.get("internal_enabled", True))
+    ext_enabled = bool(status_data.get("external_enabled", True))
+    active_errs = int(status_data.get("active_errors", 0))
 
-    int_temp_str = "--" if (active_errs & (1 << 2)) else (f"{internal_c:.1f}" if internal_c is not None else "--")
-    ext_temp_str = "--" if (active_errs & (1 << 3)) else (f"{external_c:.1f}" if external_c is not None else "--")
-    hum_str      = "--" if (active_errs & (1 << 3)) else (f"{external_hum:.1f}" if external_hum is not None else "--")
+    int_temp_str = "Disabled" if not int_enabled else ("--" if (active_errs & (1 << 2)) else (f"{internal_c:.1f}" if internal_c is not None else "--"))
+    ext_temp_str = "Disabled" if not ext_enabled else ("--" if (active_errs & (1 << 3)) else (f"{external_c:.1f}" if external_c is not None else "--"))
+    int_unit_html = '<span class="temp-unit"> °C</span>' if int_enabled else ''
+    ext_unit_html = '<span class="temp-unit"> °C</span>' if ext_enabled else ''
+    int_plain_val = f"{int_temp_str} °C" if int_enabled else "Disabled"
+    ext_plain_val = f"{ext_temp_str} °C" if ext_enabled else "Disabled"
 
     relay1       = "ON"     if status_data.get("relay1")         else "OFF"
     relay2       = "ON"     if status_data.get("relay2")         else "OFF"
@@ -510,8 +514,14 @@ def send_email_report(trigger: str, status_data: dict) -> None:
                   f'<span class="pill pill-ok">{error_label}</span>')
 
     temp_flags = []
-    if active_errs & (1 << 2): temp_flags.append('<span class="pill pill-error">Temp Sensor Error</span>')
-    if active_errs & (1 << 3): temp_flags.append('<span class="pill pill-error">Ext Temp Sensor Error</span>')
+    if not int_enabled:
+        temp_flags.append('<span class="pill pill-off">Water Disabled</span>')
+    elif active_errs & (1 << 2):
+        temp_flags.append('<span class="pill pill-error">Water Sensor Error</span>')
+    if not ext_enabled:
+        temp_flags.append('<span class="pill pill-off">Ambient Disabled</span>')
+    elif active_errs & (1 << 3):
+        temp_flags.append('<span class="pill pill-error">Ambient Sensor Error</span>')
     temp_flags_html = " ".join(temp_flags) if temp_flags else '<span class="pill pill-ok">Sensors OK</span>'
 
     # ── HTML body ──
@@ -524,19 +534,15 @@ def send_email_report(trigger: str, status_data: dict) -> None:
 
     content_html = f"""
     <div class="section">
-      <div class="section-title">Temperature &amp; Humidity</div>
+      <div class="section-title">Temperatures</div>
       <div style="text-align:center">
         <div class="temp-row">
-          <div class="temp-big">{int_temp_str}<span class="temp-unit"> °C</span></div>
+          <div class="temp-big">{int_temp_str}{int_unit_html}</div>
           <div class="temp-label">Water</div>
         </div>
         <div class="temp-row">
-          <div class="temp-big">{ext_temp_str}<span class="temp-unit"> °C</span></div>
+          <div class="temp-big">{ext_temp_str}{ext_unit_html}</div>
           <div class="temp-label">Ambient</div>
-        </div>
-        <div class="temp-row">
-          <div class="temp-big" style="color:#fb923c">{hum_str}<span class="temp-unit" style="color:#fdba74"> %</span></div>
-          <div class="temp-label">Humidity</div>
         </div>
       </div>
       <div style="margin-top:12px;text-align:center">{temp_flags_html}</div>
@@ -608,9 +614,8 @@ def send_email_report(trigger: str, status_data: dict) -> None:
         f"Event: {trigger}\n"
         f"Timestamp: {now_str}\n\n"
         f"System Status:\n"
-        f"  Water Temperature    : {int_temp_str} °C\n"
-        f"  Ambient Temperature  : {ext_temp_str} °C\n"
-        f"  Humidity             : {hum_str} %\n"
+        f"  Water Temperature    : {int_plain_val}\n"
+        f"  Ambient Temperature  : {ext_plain_val}\n"
         f"  Relay 1 (WaveMaker)  : {relay1}\n"
         f"  Relay 2 (Light)      : {relay2}\n"
         f"  Relay 3 (Air Pump)   : {relay3}\n"

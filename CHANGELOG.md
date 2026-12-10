@@ -4,9 +4,23 @@ This document outlines the major version rewrites, feature additions and histori
 
 ---
 
-## v20.x (Jul - Nov 2026)
+## v20.x (Jul - Dec 2026)
 
-### v20.6.0 (16 Nov 2026) *(Current)*
+### v20.9.0 (10 Dec 2026) *(Current)*
+- **Dual DS18B20 Temperature Architecture & Humidity Removal**:
+  - Replaced the ambient DHT22 (`GPIO 27`) sensor and `DHTesp` driver with a second DS18B20 OneWire bus (`EXTERNAL_ONE_WIRE_BUS` on `GPIO 27`) using a shared non-blocking 2-phase poller (`pollDs18b20Channel`).
+  - Removed humidity tracking, calibration offsets, UI cards/charts, and email fields across the ESP32 firmware (`automation/`) and the RPi Docker collector (`rpi-collector/`).
+- **Per-Sensor Enable/Disable & Sensor Control**:
+  - Added `internalEnabled` and `externalEnabled` flags (plus `magic`/`reserved` fields) inside `CalibrationData` while preserving the 12-byte EEPROM layout and migrating legacy offsets safely.
+  - Renamed **Sensor Calibration** to **Sensor Control** (`/tempcontrol`), adding individual enable/disable toggles for Water and Ambient sensors, `Disabled` UI/email states, and automatic error clearing when a sensor is disabled.
+  - Updated Backup/Restore and `/api/status` (`internal_enabled`, `external_enabled`) plus the RPi Collector (`db.py`, `collector.py`, `api.py`, `mailer.py`, dashboard UI) to support per-sensor enable/disable states.
+- **Dynamic OLED Layout**:
+  - Updated `updateOLED()` so when only one sensor is enabled, it automatically expands to fill the full `128x64` display with larger typography (`textSize = 4`, stepping to `3` for 5+ character values), while keeping the 50/50 split when both sensors are enabled or disabled (`OFF`).
+
+### v20.7.0 – v20.8.0 (Nov 2026)
+- Bug fixes and UI refinements across ESP32 firmware and RPi collector.
+
+### v20.6.0 (16 Nov 2026)
 - **ESP32 Core Stability & Zero-Heap Rewrite**:
   - **Zero-Heap Telemetry & Broadcasts**: Replaced dynamic `String` allocations across all hot telemetry paths (`broadcastRelayStates`, `webSocketEvent`, `handleApiStatus`, `handleRelayStatus`) with fixed stack buffers and `snprintf`, preventing FreeRTOS heap fragmentation and out-of-memory crashes.
   - **Thread-Safe FreeRTOS Concurrency**: Synchronized shared state across Core 0 and Core 1 using `stateMutex`. Decoupled WebSocket transmissions to execute strictly within Core 1 (`wsBroadcastPending`), eliminating multi-core race conditions and crashes in `WebSocketsServer`.

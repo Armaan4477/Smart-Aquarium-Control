@@ -15,7 +15,6 @@
 #include <ReadyMail.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <DHTesp.h>
 #include <time.h>
 #include <Wire.h>
 #include "soc/soc.h"
@@ -26,8 +25,8 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.8.0"
-#define FIRMWARE_DATE "23/11/2026"
+#define FIRMWARE_VERSION "V20.9.0"
+#define FIRMWARE_DATE "10/12/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
@@ -51,17 +50,17 @@ RTC_DATA_ATTR int bootCrashCount = 0;
 RTC_DATA_ATTR uint32_t bootCrashMagic = 0;
 
 // --- Hardware Pin Definitions ---
-const int relay1 = 18;       // Wave Maker
-const int relay2 = 19;       // Main Light
-const int relay3 = 23;       // Air Pump
-const int relay4 = 25;       // Secondary Light Control
-const int switch1Pin = 33;   // Physical Switch 1
-const int switch2Pin = 32;   // Physical Switch 2
-const int errorLEDPin = 4;   // Status / Error NeoPixel
-#define ONE_WIRE_BUS 26      // DS18B20 Water Temperature
-#define EXTERNAL_DHT_PIN 27  // DHT22 Ambient Temperature / Humidity
-#define OLED_SDA 21          // I2C SDA (OLED & DS1307)
-#define OLED_SCL 22          // I2C SCL (OLED & DS1307)
+const int relay1 = 18;            // Wave Maker
+const int relay2 = 19;            // Main Light
+const int relay3 = 23;            // Air Pump
+const int relay4 = 25;            // Secondary Light Control
+const int switch1Pin = 33;        // Physical Switch 1
+const int switch2Pin = 32;        // Physical Switch 2
+const int errorLEDPin = 4;        // Status / Error NeoPixel
+#define ONE_WIRE_BUS 26           // DS18B20 Water Temperature
+#define EXTERNAL_ONE_WIRE_BUS 27  // DS18B20 Ambient Temperature
+#define OLED_SDA 21               // I2C SDA (OLED & DS1307)
+#define OLED_SCL 22               // I2C SCL (OLED & DS1307)
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
@@ -81,7 +80,7 @@ const char* fallbackNtpServer = "pool.ntp.org";
 // --- FreeRTOS Mutexes & Handles ---
 SemaphoreHandle_t stateMutex = NULL;     // Guards all sysState variables
 SemaphoreHandle_t i2cMutex = NULL;       // Guards Wire (OLED + DS1307 RTC)
-SemaphoreHandle_t sensorMutex = NULL;    // Guards 1-Wire & DHT sensor reads
+SemaphoreHandle_t sensorMutex = NULL;    // Guards 1-Wire sensor reads
 SemaphoreHandle_t logMutex = NULL;       // Guards static log ring buffer
 SemaphoreHandle_t littleFsMutex = NULL;  // Guards LittleFS file operations
 SemaphoreHandle_t configMutex = NULL;    // Guards schedules, temporarySchedules, allowedIPs
@@ -119,8 +118,9 @@ Adafruit_SH1106G display = Adafruit_SH1106G(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, 
 RTC_DS1307 rtc;
 Adafruit_NeoPixel errorLED(1, errorLEDPin, NEO_GRB + NEO_KHZ800);
 OneWire oneWire(ONE_WIRE_BUS);
+OneWire externalOneWire(EXTERNAL_ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
-DHTesp externalSensors;
+DallasTemperature externalSensors(&externalOneWire);
 const byte DNS_PORT = 53;
 DNSServer dnsServer;
 WebServer server(80);
@@ -158,7 +158,10 @@ struct TemporarySchedule {
 struct CalibrationData {
   float internalOffset;
   float externalOffset;
-  float externalHumidityOffset;
+  bool internalEnabled;
+  bool externalEnabled;
+  uint8_t magic;  // 0xC1 marks initialized enable flags; preserves 12-byte EEPROM layout
+  uint8_t reserved;
 };
 
 struct DisplaySchedule {
@@ -258,7 +261,7 @@ const int AUTO_REBOOT_CONFIG_ADDR = IP_ALLOWLIST_ADDR + 1 + (MAX_ALLOWED_IPS * s
 WifiConfig wifiConfig;
 NtpConfig ntpConfig;
 AutoRebootConfig autoRebootConfig;
-CalibrationData sensorCalibration = { 0.0f, 0.0f, 0.0f };
+CalibrationData sensorCalibration = { 0.0f, 0.0f, true, true, 0xC1, 0 };
 DisplaySchedule displaySchedule = { 0xDA, 8, 0, 22, 0, 0, true };
 EmailConfig emailConfig = { 0xE2, false, "", "", "" };
 DockerConfig dockerConfig = { 0xD1, false };
@@ -293,10 +296,8 @@ struct SystemState {
   bool overrideRelay2 = false;
   float waterTemp = 0.0f;
   float externalTemp = 0.0f;
-  float externalHumidity = 0.0f;
   float internalRaw = 0.0f;
   float externalRaw = 0.0f;
-  float externalHumRaw = 0.0f;
   uint16_t activeErrors = 0;
   uint16_t acknowledgedErrors = 0;
   bool validTimeSync = false;
@@ -344,16 +345,20 @@ static unsigned long switch2PressStartTime = 0;
 static bool switch1LastState = false;
 static bool switch2LastState = false;
 
-// Sensor reading state (Non-blocking)
-enum Ds18b20State { DS_IDLE, DS_WAITING };
-static Ds18b20State dsState = DS_IDLE;
-static unsigned long dsRequestTime = 0;
-static unsigned long lastTempPoll = 0;
-static unsigned long lastExternalTempPoll = 0;
+// Sensor reading state (Non-blocking 2-phase DS18B20 polling)
+enum Ds18b20State { DS_IDLE,
+                    DS_WAITING };
+struct Ds18b20Poller {
+  Ds18b20State state;
+  unsigned long requestTime;
+  unsigned long lastPoll;
+  int consecutiveFailures;
+  bool forcePoll;
+};
+static Ds18b20Poller waterPoller = { DS_IDLE, 0, 0, 0, false };
+static Ds18b20Poller ambientPoller = { DS_IDLE, 0, 0, 0, false };
 const int MAX_TEMP_FAILURES = 5;
 const int MAX_EXTERNAL_TEMP_FAILURES = 3;
-static int consecutiveTempFailures = 0;
-static int consecutiveExternalTempFailures = 0;
 
 // Reconnection intervals
 static unsigned long lastWifiConnectAttempt = 0;
@@ -361,7 +366,7 @@ const unsigned long WIFI_RECONNECT_INTERVAL = 30000;
 static unsigned long lastNtpRetry = 0;
 const unsigned long NTP_RETRY_INTERVAL = 30000;
 static unsigned long lastRtcSyncCheck = 0;
-const unsigned long RTC_SYNC_INTERVAL = 3600000; // Hourly RTC drift check
+const unsigned long RTC_SYNC_INTERVAL = 3600000;  // Hourly RTC drift check
 static unsigned long apShutdownTime = 0;
 static bool pendingApShutdown = false;
 
@@ -425,9 +430,9 @@ void overrideLEDState() {
     } else if (errors & ERR_RTC) {
       setNeoPixelColor(128, 0, 128);  // Purple: RTC
     } else if ((errors & ERR_TEMP_INT) || (errors & ERR_TEMP_EXT)) {
-      setNeoPixelColor(255, 0, 0);    // Red: Sensor
+      setNeoPixelColor(255, 0, 0);  // Red: Sensor
     } else if (errors & ERR_NTP) {
-      setNeoPixelColor(0, 0, 255);    // Blue: NTP
+      setNeoPixelColor(0, 0, 255);  // Blue: NTP
     } else {
       setNeoPixelColor(255, 255, 255);  // White: General
     }
@@ -596,11 +601,20 @@ void streamLogsJson(WebServer& srv) {
     char escBuf[MAX_LOG_MSG_LEN * 2 + 8];
     size_t outIdx = 0;
     for (const char* p = e.message; *p && outIdx < sizeof(escBuf) - 4; p++) {
-      if (*p == '"') { escBuf[outIdx++] = '\\'; escBuf[outIdx++] = '"'; }
-      else if (*p == '\\') { escBuf[outIdx++] = '\\'; escBuf[outIdx++] = '\\'; }
-      else if (*p == '\n') { escBuf[outIdx++] = '\\'; escBuf[outIdx++] = 'n'; }
-      else if (*p == '\r') { continue; }
-      else { escBuf[outIdx++] = *p; }
+      if (*p == '"') {
+        escBuf[outIdx++] = '\\';
+        escBuf[outIdx++] = '"';
+      } else if (*p == '\\') {
+        escBuf[outIdx++] = '\\';
+        escBuf[outIdx++] = '\\';
+      } else if (*p == '\n') {
+        escBuf[outIdx++] = '\\';
+        escBuf[outIdx++] = 'n';
+      } else if (*p == '\r') {
+        continue;
+      } else {
+        escBuf[outIdx++] = *p;
+      }
     }
     escBuf[outIdx++] = '"';
     escBuf[outIdx++] = '}';
@@ -609,7 +623,7 @@ void streamLogsJson(WebServer& srv) {
   }
 
   srv.sendContent("]}");
-  srv.sendContent(""); // Cleanly terminates chunked transfer
+  srv.sendContent("");  // Cleanly terminates chunked transfer
   xSemaphoreGive(logMutex);
 }
 
@@ -782,19 +796,22 @@ void broadcastRelayStates() {
   float internalRaw = s.waterTemp - sensorCalibration.internalOffset;
   float externalRaw = s.externalTemp - sensorCalibration.externalOffset;
 
-  char msg[384];
+  char msg[416];
   snprintf(msg, sizeof(msg),
            "{\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
-           "\"temperature\":%.1f,\"externalTemperature\":%.1f,\"externalHumidity\":%.1f,"
+           "\"temperature\":%.1f,\"externalTemperature\":%.1f,"
            "\"internalRawTemp\":%.2f,\"externalRawTemp\":%.2f,"
+           "\"internalEnabled\":%s,\"externalEnabled\":%s,"
            "\"override1\":%s,\"override2\":%s,"
            "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,"
            "\"relay1Name\":\"WaveMaker\",\"relay2Name\":\"Light\",\"relay3Name\":\"Air Pump\"}",
            (s.relay1State || s.overrideRelay1) ? "true" : "false",
            (s.relay2State || s.overrideRelay2) ? "true" : "false",
            (s.relay3State || s.overrideRelay1) ? "true" : "false",
-           s.waterTemp, s.externalTemp, s.externalHumidity,
+           s.waterTemp, s.externalTemp,
            internalRaw, externalRaw,
+           sensorCalibration.internalEnabled ? "true" : "false",
+           sensorCalibration.externalEnabled ? "true" : "false",
            s.overrideRelay1 ? "true" : "false",
            s.overrideRelay2 ? "true" : "false",
            s.feedingModeActive ? "true" : "false",
@@ -824,19 +841,22 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
     float internalRaw = s.waterTemp - sensorCalibration.internalOffset;
     float externalRaw = s.externalTemp - sensorCalibration.externalOffset;
 
-    char msg[384];
+    char msg[416];
     snprintf(msg, sizeof(msg),
              "{\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
-             "\"temperature\":%.1f,\"externalTemperature\":%.1f,\"externalHumidity\":%.1f,"
+             "\"temperature\":%.1f,\"externalTemperature\":%.1f,"
              "\"internalRawTemp\":%.2f,\"externalRawTemp\":%.2f,"
+             "\"internalEnabled\":%s,\"externalEnabled\":%s,"
              "\"override1\":%s,\"override2\":%s,"
              "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,"
              "\"relay1Name\":\"WaveMaker\",\"relay2Name\":\"Light\",\"relay3Name\":\"Air Pump\"}",
              (s.relay1State || s.overrideRelay1) ? "true" : "false",
              (s.relay2State || s.overrideRelay2) ? "true" : "false",
              (s.relay3State || s.overrideRelay1) ? "true" : "false",
-             s.waterTemp, s.externalTemp, s.externalHumidity,
+             s.waterTemp, s.externalTemp,
              internalRaw, externalRaw,
+             sensorCalibration.internalEnabled ? "true" : "false",
+             sensorCalibration.externalEnabled ? "true" : "false",
              s.overrideRelay1 ? "true" : "false",
              s.overrideRelay2 ? "true" : "false",
              s.feedingModeActive ? "true" : "false",
@@ -847,6 +867,73 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
 }
 
 // --- OLED Display Rendering (Core 1 Only, Thread-Safe with Dirty Tracking) ---
+void drawOledHalfSensor(int xOffset, const char* label, int labelX,
+                        bool enabled, float temp, bool activeErr, bool ackErr, bool blinkState) {
+  display.setTextSize(1);
+  display.setCursor(labelX, 0);
+  display.print(label);
+
+  if (!enabled) {
+    display.setTextSize(2);
+    display.setCursor(xOffset + 13, 31);
+    display.print("OFF");
+  } else if (activeErr) {
+    if (blinkState) {
+      display.setTextSize(4);
+      display.setCursor(xOffset + 19, 20);
+      display.print("E");
+    }
+  } else if (ackErr) {
+    display.setTextSize(4);
+    display.setCursor(xOffset + 7, 20);
+    display.print("--");
+  } else {
+    char buf[8];
+    dtostrf(temp, 4, 1, buf);
+    display.setTextSize(2);
+    int numW = strlen(buf) * 12;
+    int x = xOffset + max(0, (62 - numW) / 2);
+    display.setCursor(x, 31);
+    display.print(buf);
+    display.drawCircle(x + numW + 3, 31 + 4, 3, SH110X_WHITE);
+  }
+}
+
+void drawOledSingleSensor(const char* label, float temp, bool activeErr, bool ackErr, bool blinkState) {
+  display.setTextSize(2);
+  int labelW = strlen(label) * 12;
+  display.setCursor(max(0, (SCREEN_WIDTH - labelW) / 2), 0);
+  display.print(label);
+  display.drawFastHLine(0, 18, SCREEN_WIDTH, SH110X_WHITE);
+
+  if (activeErr) {
+    if (blinkState) {
+      display.setTextSize(4);
+      display.setCursor(28, 26);
+      display.print("ERR");
+    }
+  } else if (ackErr) {
+    display.setTextSize(4);
+    display.setCursor(40, 26);
+    display.print("--");
+  } else {
+    char buf[8];
+    dtostrf(temp, 4, 1, buf);
+    int textSize = (strlen(buf) <= 4) ? 4 : 3;
+    int charW = 6 * textSize;
+    int charH = 8 * textSize;
+    int numW = strlen(buf) * charW;
+    int circleR = (textSize == 4) ? 4 : 3;
+    int totalW = numW + 4 + (circleR * 2);
+    int x = max(0, (SCREEN_WIDTH - totalW) / 2);
+    int y = 19 + ((SCREEN_HEIGHT - 19 - charH) / 2);
+    display.setTextSize(textSize);
+    display.setCursor(x, y);
+    display.print(buf);
+    display.drawCircle(x + numW + 4 + circleR, y + circleR + 2, circleR, SH110X_WHITE);
+  }
+}
+
 void updateOLED(bool forceRedraw) {
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -858,20 +945,17 @@ void updateOLED(bool forceRedraw) {
 
   static float lastRenderedWater = -999.0f;
   static float lastRenderedExt = -999.0f;
-  static float lastRenderedHum = -999.0f;
+  static bool lastRenderedIntEn = true;
+  static bool lastRenderedExtEn = true;
   static uint16_t lastRenderedActiveErr = 0xFFFF;
   static uint16_t lastRenderedAckErr = 0xFFFF;
   static bool lastRenderedOledState = false;
   static bool lastRenderedBlink = false;
 
-  bool stateChanged = forceRedraw ||
-                      (s.oledPhysicalState != lastRenderedOledState) ||
-                      (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) ||
-                      (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) ||
-                      (fabs(s.externalHumidity - lastRenderedHum) >= 0.5f) ||
-                      (s.activeErrors != lastRenderedActiveErr) ||
-                      (s.acknowledgedErrors != lastRenderedAckErr) ||
-                      (s.oledBlinkState != lastRenderedBlink);
+  bool intEn = sensorCalibration.internalEnabled;
+  bool extEn = sensorCalibration.externalEnabled;
+
+  bool stateChanged = forceRedraw || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
 
   if (!stateChanged) return;
 
@@ -888,65 +972,34 @@ void updateOLED(bool forceRedraw) {
   }
 
   display.clearDisplay();
-  display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
-  display.setTextSize(1);
-  display.setCursor(12, 0);
-  display.print("WATER");
-  display.setCursor(74, 0);
-  display.print("AMBIENT");
-  display.drawFastHLine(0, 10, 63, SH110X_WHITE);
-  display.drawFastHLine(65, 10, 63, SH110X_WHITE);
 
-  // Water Temp / Error
-  if (s.activeErrors & ERR_TEMP_INT) {
-    if (s.oledBlinkState) {
-      display.setTextSize(4);
-      display.setCursor(16, 20);
-      display.print("E");
+  if (intEn != extEn) {
+    // Single active sensor: expand to occupy the full 128x64 OLED
+    if (intEn) {
+      drawOledSingleSensor("WATER", s.waterTemp,
+                           (s.activeErrors & ERR_TEMP_INT) != 0,
+                           (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                           s.oledBlinkState);
+    } else {
+      drawOledSingleSensor("AMBIENT", s.externalTemp,
+                           (s.activeErrors & ERR_TEMP_EXT) != 0,
+                           (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                           s.oledBlinkState);
     }
-  } else if (s.acknowledgedErrors & ERR_TEMP_INT) {
-    display.setTextSize(4);
-    display.setCursor(8, 20);
-    display.print("--");
   } else {
-    char intBuf[8];
-    dtostrf(s.waterTemp, 4, 1, intBuf);
-    display.setTextSize(2);
-    int intNumW = strlen(intBuf) * 12;
-    int intX = max(0, (62 - intNumW) / 2);
-    display.setCursor(intX, 31);
-    display.print(intBuf);
-    display.drawCircle(intX + intNumW + 3, 31 + 4, 3, SH110X_WHITE);
-  }
+    // Both enabled or both disabled: 50-50 split view
+    display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
+    display.drawFastHLine(0, 10, 63, SH110X_WHITE);
+    display.drawFastHLine(65, 10, 63, SH110X_WHITE);
 
-  // Ambient Temp / Humidity / Error
-  if (s.activeErrors & ERR_TEMP_EXT) {
-    if (s.oledBlinkState) {
-      display.setTextSize(4);
-      display.setCursor(79, 20);
-      display.print("E");
-    }
-  } else if (s.acknowledgedErrors & ERR_TEMP_EXT) {
-    display.setTextSize(4);
-    display.setCursor(71, 20);
-    display.print("--");
-  } else {
-    char extBuf[8];
-    dtostrf(s.externalTemp, 4, 1, extBuf);
-    display.setTextSize(2);
-    int extNumW = strlen(extBuf) * 12;
-    int extX = 65 + max(0, (62 - extNumW) / 2);
-    display.setCursor(extX, 20);
-    display.print(extBuf);
-    display.drawCircle(extX + extNumW + 3, 20 + 4, 3, SH110X_WHITE);
-
-    char humBuf[8];
-    dtostrf(s.externalHumidity, 4, 1, humBuf);
-    strcat(humBuf, "%");
-    int humNumW = strlen(humBuf) * 12;
-    int humX = 65 + max(0, (62 - humNumW) / 2);
-    display.setCursor(humX, 43);
-    display.print(humBuf);
+    drawOledHalfSensor(0, "WATER", 12, intEn, s.waterTemp,
+                       (s.activeErrors & ERR_TEMP_INT) != 0,
+                       (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                       s.oledBlinkState);
+    drawOledHalfSensor(65, "AMBIENT", 74, extEn, s.externalTemp,
+                       (s.activeErrors & ERR_TEMP_EXT) != 0,
+                       (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                       s.oledBlinkState);
   }
 
   display.display();
@@ -954,7 +1007,8 @@ void updateOLED(bool forceRedraw) {
 
   lastRenderedWater = s.waterTemp;
   lastRenderedExt = s.externalTemp;
-  lastRenderedHum = s.externalHumidity;
+  lastRenderedIntEn = intEn;
+  lastRenderedExtEn = extEn;
   lastRenderedActiveErr = s.activeErrors;
   lastRenderedAckErr = s.acknowledgedErrors;
   lastRenderedOledState = s.oledPhysicalState;
@@ -1027,7 +1081,7 @@ void attemptTimeSyncNonBlocking() {
   // Non-blocking check (50ms timeout)
   bool synced = getLocalTime(&timeinfo, 50);
 
-  if (synced && timeinfo.tm_year >= 123) { // Year >= 2023
+  if (synced && timeinfo.tm_year >= 123) {  // Year >= 2023
     bool wasSynced = false;
     bool rtcAvail = false;
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1159,21 +1213,30 @@ void loadIpAllowlistFromEEPROM() {
 }
 
 void saveCalibrationSettings() {
+  sensorCalibration.magic = 0xC1;
+  sensorCalibration.reserved = 0;
   EEPROM.put(CALIBRATION_START_ADDR, sensorCalibration);
   EEPROM.commit();
-  storeLogEntry("Sensor calibration settings saved to EEPROM");
+  storeLogEntry("Sensor control settings saved to EEPROM");
 }
 
 void loadCalibrationSettings() {
   CalibrationData storedData;
   EEPROM.get(CALIBRATION_START_ADDR, storedData);
-  if (storedData.internalOffset >= -10.0f && storedData.internalOffset <= 10.0f &&
-      storedData.externalOffset >= -10.0f && storedData.externalOffset <= 10.0f &&
-      storedData.externalHumidityOffset >= -100.0f && storedData.externalHumidityOffset <= 100.0f) {
-    sensorCalibration = storedData;
+  if (storedData.internalOffset >= -10.0f && storedData.internalOffset <= 10.0f && storedData.externalOffset >= -10.0f && storedData.externalOffset <= 10.0f) {
+    if (storedData.magic == 0xC1) {
+      sensorCalibration = storedData;
+    } else {
+      sensorCalibration.internalOffset = storedData.internalOffset;
+      sensorCalibration.externalOffset = storedData.externalOffset;
+      sensorCalibration.internalEnabled = true;
+      sensorCalibration.externalEnabled = true;
+      storeLogEntry("Migrated sensor control settings in EEPROM");
+      saveCalibrationSettings();
+    }
   } else {
-    sensorCalibration = { 0.0f, 0.0f, 0.0f };
-    storeLogEntry("Using default sensor calibration settings");
+    sensorCalibration = { 0.0f, 0.0f, true, true, 0xC1, 0 };
+    storeLogEntry("Using default sensor control settings");
     saveCalibrationSettings();
   }
 }
@@ -1188,10 +1251,7 @@ void saveDisplaySchedule() {
 void loadDisplaySchedule() {
   DisplaySchedule stored;
   EEPROM.get(DISPLAY_SCHEDULE_ADDR, stored);
-  if (stored.magic == 0xDA && stored.onHour >= 0 && stored.onHour <= 23 &&
-      stored.onMinute >= 0 && stored.onMinute <= 59 && stored.offHour >= 0 &&
-      stored.offHour <= 23 && stored.offMinute >= 0 && stored.offMinute <= 59 &&
-      stored.overrideMode <= 2) {
+  if (stored.magic == 0xDA && stored.onHour >= 0 && stored.onHour <= 23 && stored.onMinute >= 0 && stored.onMinute <= 59 && stored.offHour >= 0 && stored.offHour <= 23 && stored.offMinute >= 0 && stored.offMinute <= 59 && stored.overrideMode <= 2) {
     displaySchedule = stored;
   } else {
     saveDisplaySchedule();
@@ -1515,7 +1575,7 @@ void checkTemporarySchedules() {
 
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
 
-  for (size_t i = 0; i < tempScheduleCount; ) {
+  for (size_t i = 0; i < tempScheduleCount;) {
     TemporarySchedule& schedule = temporarySchedules[i];
     bool shouldRemove = false;
 
@@ -1559,6 +1619,105 @@ void checkTemporarySchedules() {
 }
 
 // --- Non-Blocking Sensor Polling Implementations ---
+// Reject 85.0°C power-on scratchpad reading as well as disconnect/out-of-range values
+inline bool isValidDs18b20Temp(float tempC) {
+  return tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f && tempC != 85.0f;
+}
+
+// Shared 2-phase non-blocking DS18B20 poller: Request -> Wait 750ms -> Read
+void pollDs18b20Channel(DallasTemperature& bus, Ds18b20Poller& poller,
+                        bool enabled, unsigned long pollIntervalMs, int maxFailures,
+                        uint16_t errBit, float offset,
+                        float* outCalibrated, float* outRaw,
+                        const char* restoreLogMsg, const char* failLogFmt,
+                        const char* emailTrigger) {
+  if (!enabled) {
+    poller.state = DS_IDLE;
+    poller.consecutiveFailures = 0;
+    poller.forcePoll = false;
+    bool clearedError = false;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if ((sysState.activeErrors & errBit) || (sysState.acknowledgedErrors & errBit)) {
+        sysState.activeErrors &= ~errBit;
+        sysState.acknowledgedErrors &= ~errBit;
+        clearedError = true;
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    if (clearedError) {
+      requestWsBroadcast();
+      requestOledUpdate();
+    }
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (poller.state == DS_IDLE) {
+    if (poller.forcePoll || (now - poller.lastPoll >= pollIntervalMs)) {
+      if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        bus.requestTemperatures();
+        poller.requestTime = millis();
+        poller.state = DS_WAITING;
+        poller.forcePoll = false;
+        xSemaphoreGive(sensorMutex);
+      }
+    }
+    return;
+  }
+
+  if (now - poller.requestTime < 750) return;
+
+  float tempC = DEVICE_DISCONNECTED_C;
+  if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    tempC = bus.getTempCByIndex(0);
+    xSemaphoreGive(sensorMutex);
+  }
+  poller.state = DS_IDLE;
+  poller.lastPoll = millis();
+
+  if (isValidDs18b20Temp(tempC)) {
+    float calTemp = tempC + offset;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      *outCalibrated = calTemp;
+      *outRaw = tempC;
+      if (restoreLogMsg && (sysState.activeErrors & errBit)) {
+        storeLogEntry(restoreLogMsg);
+      }
+      sysState.activeErrors &= ~errBit;
+      sysState.acknowledgedErrors &= ~errBit;
+      xSemaphoreGive(stateMutex);
+    }
+    poller.consecutiveFailures = 0;
+    requestWsBroadcast();
+    requestOledUpdate();
+  } else {
+    poller.consecutiveFailures++;
+    if (poller.consecutiveFailures >= maxFailures) {
+      bool shouldEmail = false;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (!(sysState.activeErrors & errBit) && !(sysState.acknowledgedErrors & errBit)) {
+          sysState.activeErrors |= errBit;
+          shouldEmail = true;
+        } else if (!(sysState.acknowledgedErrors & errBit)) {
+          sysState.activeErrors |= errBit;
+        }
+        xSemaphoreGive(stateMutex);
+      }
+      if (shouldEmail) {
+        char failBuf[64];
+        snprintf(failBuf, sizeof(failBuf), failLogFmt, poller.consecutiveFailures);
+        storeLogEntry(failBuf);
+        if (!emailInProgress && !emailRequestPending) {
+          strlcpy(pendingEmailTrigger, emailTrigger, sizeof(pendingEmailTrigger));
+          emailRequestPending = true;
+        }
+      }
+      requestOledUpdate();
+    }
+  }
+}
+
 void pollSensorsNonBlocking() {
   bool otaActive = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
@@ -1567,163 +1726,40 @@ void pollSensorsNonBlocking() {
   }
   if (otaActive) return;
 
-  unsigned long now = millis();
+  // 1) DS18B20 Water Temperature (Every 20s)
+  pollDs18b20Channel(sensors, waterPoller, sensorCalibration.internalEnabled,
+                     20000, MAX_TEMP_FAILURES,
+                     ERR_TEMP_INT, sensorCalibration.internalOffset,
+                     &sysState.waterTemp, &sysState.internalRaw,
+                     "Water temperature sensor restored",
+                     "Error: Water Temp sensor failed %d times",
+                     "Water Temperature Sensor Error");
 
-  // 1) DS18B20 Water Temperature (2-Phase Non-Blocking: Request -> Wait 750ms -> Read)
-  if (dsState == DS_IDLE) {
-    if (now - lastTempPoll >= 20000) {
-      if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        sensors.requestTemperatures();
-        dsRequestTime = millis();
-        dsState = DS_WAITING;
-        xSemaphoreGive(sensorMutex);
-      }
-    }
-  } else if (dsState == DS_WAITING) {
-    if (now - dsRequestTime >= 750) {
-      float tempC = DEVICE_DISCONNECTED_C;
-      if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        tempC = sensors.getTempCByIndex(0);
-        xSemaphoreGive(sensorMutex);
-      }
-      dsState = DS_IDLE;
-      lastTempPoll = millis();
-
-      // Reject 85.0°C power-on scratchpad reading as well as disconnect
-      if (tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f && tempC != 85.0f) {
-        float calTemp = tempC + sensorCalibration.internalOffset;
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-          sysState.waterTemp = calTemp;
-          sysState.internalRaw = tempC;
-          sysState.activeErrors &= ~ERR_TEMP_INT;
-          sysState.acknowledgedErrors &= ~ERR_TEMP_INT;
-          xSemaphoreGive(stateMutex);
-        }
-        consecutiveTempFailures = 0;
-        requestWsBroadcast();
-        requestOledUpdate();
-      } else {
-        consecutiveTempFailures++;
-        if (consecutiveTempFailures >= MAX_TEMP_FAILURES) {
-          bool shouldEmail = false;
-          if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            if (!(sysState.activeErrors & ERR_TEMP_INT) && !(sysState.acknowledgedErrors & ERR_TEMP_INT)) {
-              sysState.activeErrors |= ERR_TEMP_INT;
-              shouldEmail = true;
-            } else if (!(sysState.acknowledgedErrors & ERR_TEMP_INT)) {
-              sysState.activeErrors |= ERR_TEMP_INT;
-            }
-            xSemaphoreGive(stateMutex);
-          }
-          if (shouldEmail) {
-            char failBuf[64];
-            snprintf(failBuf, sizeof(failBuf), "Error: Water Temp sensor failed %d times", consecutiveTempFailures);
-            storeLogEntry(failBuf);
-            if (!emailInProgress && !emailRequestPending) {
-              strlcpy(pendingEmailTrigger, "Water Temperature Sensor Error", sizeof(pendingEmailTrigger));
-              emailRequestPending = true;
-            }
-          }
-          requestOledUpdate();
-        }
-      }
-    }
-  }
-
-  // 2) DHT22 Ambient Temperature and Humidity (Every 60s)
-  if (now - lastExternalTempPoll >= 60000) {
-    float tempC = NAN;
-    float hum = NAN;
-    bool readSuccess = false;
-
-    if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      TempAndHumidity dhtData = externalSensors.getTempAndHumidity();
-      if (externalSensors.getStatus() == DHTesp::ERROR_NONE &&
-          !isnan(dhtData.temperature) && !isnan(dhtData.humidity) &&
-          dhtData.temperature >= -40.0f && dhtData.temperature <= 80.0f &&
-          dhtData.humidity >= 0.0f && dhtData.humidity <= 100.0f) {
-        tempC = dhtData.temperature;
-        hum = dhtData.humidity;
-        readSuccess = true;
-      }
-      xSemaphoreGive(sensorMutex);
-    }
-    lastExternalTempPoll = millis();
-
-    if (readSuccess) {
-      float calTemp = tempC + sensorCalibration.externalOffset;
-      float calHum = hum + sensorCalibration.externalHumidityOffset;
-      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        sysState.externalTemp = calTemp;
-        sysState.externalHumidity = calHum;
-        sysState.externalRaw = tempC;
-        sysState.externalHumRaw = hum;
-        if (sysState.activeErrors & ERR_TEMP_EXT) {
-          storeLogEntry("Ambient temperature sensor restored");
-        }
-        sysState.activeErrors &= ~ERR_TEMP_EXT;
-        sysState.acknowledgedErrors &= ~ERR_TEMP_EXT;
-        xSemaphoreGive(stateMutex);
-      }
-      consecutiveExternalTempFailures = 0;
-      requestWsBroadcast();
-      requestOledUpdate();
-    } else {
-      consecutiveExternalTempFailures++;
-      if (consecutiveExternalTempFailures >= MAX_EXTERNAL_TEMP_FAILURES) {
-        bool shouldEmail = false;
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-          if (!(sysState.activeErrors & ERR_TEMP_EXT) && !(sysState.acknowledgedErrors & ERR_TEMP_EXT)) {
-            sysState.activeErrors |= ERR_TEMP_EXT;
-            shouldEmail = true;
-          } else if (!(sysState.acknowledgedErrors & ERR_TEMP_EXT)) {
-            sysState.activeErrors |= ERR_TEMP_EXT;
-          }
-          xSemaphoreGive(stateMutex);
-        }
-        if (shouldEmail) {
-          char failBuf[64];
-          snprintf(failBuf, sizeof(failBuf), "Error: Ambient Temp sensor failed %d times", consecutiveExternalTempFailures);
-          storeLogEntry(failBuf);
-          if (!emailInProgress && !emailRequestPending) {
-            strlcpy(pendingEmailTrigger, "Ambient Temperature Sensor Error", sizeof(pendingEmailTrigger));
-            emailRequestPending = true;
-          }
-        }
-        requestOledUpdate();
-      }
-    }
-  }
+  // 2) DS18B20 Ambient Temperature (Every 60s)
+  pollDs18b20Channel(externalSensors, ambientPoller, sensorCalibration.externalEnabled,
+                     60000, MAX_EXTERNAL_TEMP_FAILURES,
+                     ERR_TEMP_EXT, sensorCalibration.externalOffset,
+                     &sysState.externalTemp, &sysState.externalRaw,
+                     "Ambient temperature sensor restored",
+                     "Error: Ambient Temp sensor failed %d times",
+                     "Ambient Temperature Sensor Error");
 }
 
 // Immediate raw temperature reading for calibration / status
 void tempTemperature() {
   if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    float tempC = sensors.getTempCByIndex(0);
-    TempAndHumidity dhtData = externalSensors.getTempAndHumidity();
-    float externalTempC = NAN;
-    float hum = NAN;
-    if (externalSensors.getStatus() == DHTesp::ERROR_NONE &&
-        !isnan(dhtData.temperature) && !isnan(dhtData.humidity) &&
-        dhtData.temperature >= -40.0f && dhtData.temperature <= 80.0f &&
-        dhtData.humidity >= 0.0f && dhtData.humidity <= 100.0f) {
-      externalTempC = dhtData.temperature;
-      hum = dhtData.humidity;
-    }
+    float tempC = sensorCalibration.internalEnabled ? sensors.getTempCByIndex(0) : DEVICE_DISCONNECTED_C;
+    float externalTempC = sensorCalibration.externalEnabled ? externalSensors.getTempCByIndex(0) : DEVICE_DISCONNECTED_C;
     xSemaphoreGive(sensorMutex);
 
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (tempC != DEVICE_DISCONNECTED_C && tempC > -50.0f && tempC < 110.0f && tempC != 85.0f) {
+      if (sensorCalibration.internalEnabled && isValidDs18b20Temp(tempC)) {
         sysState.waterTemp = tempC + sensorCalibration.internalOffset;
         sysState.internalRaw = tempC;
       }
-      if (!isnan(externalTempC)) {
+      if (sensorCalibration.externalEnabled && isValidDs18b20Temp(externalTempC)) {
         sysState.externalTemp = externalTempC + sensorCalibration.externalOffset;
         sysState.externalRaw = externalTempC;
-      }
-      if (!isnan(hum)) {
-        sysState.externalHumidity = hum + sensorCalibration.externalHumidityOffset;
-        sysState.externalHumRaw = hum;
       }
       xSemaphoreGive(stateMutex);
     }
@@ -1770,11 +1806,20 @@ void sendEmailWithLogs(const char* trigger) {
                          "%s{\"id\":%u,\"timestamp\":\"%s\",\"message\":\"",
                          (i > 0) ? "," : "", e.id, e.timestamp);
       for (const char* p = e.message; *p && offset < sizeof(logAttachmentBuf) - 32; p++) {
-        if (*p == '"') { logAttachmentBuf[offset++] = '\\'; logAttachmentBuf[offset++] = '"'; }
-        else if (*p == '\\') { logAttachmentBuf[offset++] = '\\'; logAttachmentBuf[offset++] = '\\'; }
-        else if (*p == '\n') { logAttachmentBuf[offset++] = '\\'; logAttachmentBuf[offset++] = 'n'; }
-        else if (*p == '\r') { continue; }
-        else { logAttachmentBuf[offset++] = *p; }
+        if (*p == '"') {
+          logAttachmentBuf[offset++] = '\\';
+          logAttachmentBuf[offset++] = '"';
+        } else if (*p == '\\') {
+          logAttachmentBuf[offset++] = '\\';
+          logAttachmentBuf[offset++] = '\\';
+        } else if (*p == '\n') {
+          logAttachmentBuf[offset++] = '\\';
+          logAttachmentBuf[offset++] = 'n';
+        } else if (*p == '\r') {
+          continue;
+        } else {
+          logAttachmentBuf[offset++] = *p;
+        }
       }
       offset += snprintf(logAttachmentBuf + offset, sizeof(logAttachmentBuf) - offset, "\"}");
     }
@@ -1791,15 +1836,27 @@ void sendEmailWithLogs(const char* trigger) {
   message.headers.add(rfc822_to, "User <" + String(emailConfig.recipient) + ">");
   message.headers.add(rfc822_subject, String(emailSubject) + " - " + trigger);
 
+  char waterTempStr[16];
+  char extTempStr[16];
+  if (sensorCalibration.internalEnabled) {
+    snprintf(waterTempStr, sizeof(waterTempStr), "%.1f °C", s.waterTemp);
+  } else {
+    strlcpy(waterTempStr, "Disabled", sizeof(waterTempStr));
+  }
+  if (sensorCalibration.externalEnabled) {
+    snprintf(extTempStr, sizeof(extTempStr), "%.1f °C", s.externalTemp);
+  } else {
+    strlcpy(extTempStr, "Disabled", sizeof(extTempStr));
+  }
+
   char bodyBuf[600];
   snprintf(bodyBuf, sizeof(bodyBuf),
            "Aquarium Control System Report\n"
            "Event: %s\n"
            "Timestamp: %s\n\n"
            "System Status:\n"
-           "Water Temperature: %.1f °C\n"
-           "Ambient Temperature: %.1f °C\n"
-           "External Humidity: %.1f %%\n"
+           "Water Temperature: %s\n"
+           "Ambient Temperature: %s\n"
            "Relay 1 (WaveMaker): %s\n"
            "Relay 2 (Light): %s\n"
            "Relay 3 (Air Pump): %s\n"
@@ -1809,7 +1866,7 @@ void sendEmailWithLogs(const char* trigger) {
            "Total Acknowledged Errors: %d\n\n"
            "Full logs are attached as logs.json",
            trigger, formattedTime,
-           s.waterTemp, s.externalTemp, s.externalHumidity,
+           waterTempStr, extTempStr,
            s.relay1State ? "ON" : "OFF",
            s.relay2State ? "ON" : "OFF",
            s.relay3State ? "ON" : "OFF",
@@ -2119,8 +2176,12 @@ void handleBackup() {
   }
   server.sendContent("],");
 
-  snprintf(chunk, sizeof(chunk), "\"sensorCalibration\":{\"internalOffset\":%.2f,\"externalOffset\":%.2f},",
-           sensorCalibration.internalOffset, sensorCalibration.externalOffset);
+  snprintf(chunk, sizeof(chunk),
+           "\"sensorCalibration\":{\"internalOffset\":%.2f,\"externalOffset\":%.2f,"
+           "\"internalEnabled\":%s,\"externalEnabled\":%s},",
+           sensorCalibration.internalOffset, sensorCalibration.externalOffset,
+           sensorCalibration.internalEnabled ? "true" : "false",
+           sensorCalibration.externalEnabled ? "true" : "false");
   server.sendContent(chunk);
 
   snprintf(chunk, sizeof(chunk), "\"displaySchedule\":{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u},",
@@ -2167,7 +2228,7 @@ void handleBackup() {
     xSemaphoreGive(configMutex);
   }
   server.sendContent("]}");
-  server.sendContent(""); // Clean termination
+  server.sendContent("");  // Clean termination
 }
 
 void handleRestoreCheck() {
@@ -2262,8 +2323,14 @@ void handleRestore() {
   }
 
   if (doc.containsKey("sensorCalibration")) {
-    sensorCalibration.internalOffset = doc["sensorCalibration"]["internalOffset"];
-    sensorCalibration.externalOffset = doc["sensorCalibration"]["externalOffset"];
+    sensorCalibration.internalOffset = doc["sensorCalibration"]["internalOffset"] | 0.0f;
+    sensorCalibration.externalOffset = doc["sensorCalibration"]["externalOffset"] | 0.0f;
+    sensorCalibration.internalEnabled = doc["sensorCalibration"].containsKey("internalEnabled")
+                                          ? (bool)doc["sensorCalibration"]["internalEnabled"]
+                                          : true;
+    sensorCalibration.externalEnabled = doc["sensorCalibration"].containsKey("externalEnabled")
+                                          ? (bool)doc["sensorCalibration"]["externalEnabled"]
+                                          : true;
     saveCalibrationSettings();
   }
 
@@ -2444,7 +2511,7 @@ void handleGetSchedules() {
   }
 
   server.sendContent("]");
-  server.sendContent(""); // Clean termination
+  server.sendContent("");  // Clean termination
 }
 
 void handleAddSchedule() {
@@ -2452,8 +2519,7 @@ void handleAddSchedule() {
     JsonDocument doc;
     DeserializationError error = deserializeJson(doc, server.arg("plain"));
     if (!error) {
-      if (!doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") ||
-          doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
+      if (!doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
         server.send(400, "application/json", "{\"error\":\"Missing relay, onTime, or offTime\"}");
         storeLogEntry("Add Schedule failed: Missing fields.");
         return;
@@ -2691,19 +2757,22 @@ void handleRelayStatus() {
     }
   }
 
-  char json[256];
+  char json[320];
   snprintf(json, sizeof(json),
            "{\"1\":%s,\"2\":%s,\"3\":%s,"
            "\"temperature\":%.1f,"
            "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,"
-           "\"externalTemperature\":%.1f,\"externalHumidity\":%.1f}",
+           "\"externalTemperature\":%.1f,"
+           "\"internalEnabled\":%s,\"externalEnabled\":%s}",
            (s.relay1State || s.overrideRelay1) ? "true" : "false",
            (s.relay2State || s.overrideRelay2) ? "true" : "false",
            (s.relay3State || s.overrideRelay1) ? "true" : "false",
            s.waterTemp,
            s.feedingModeActive ? "true" : "false",
            timeRemaining,
-           s.externalTemp, s.externalHumidity);
+           s.externalTemp,
+           sensorCalibration.internalEnabled ? "true" : "false",
+           sensorCalibration.externalEnabled ? "true" : "false");
 
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", json);
@@ -2818,7 +2887,7 @@ void handleGetTemporarySchedules() {
   }
 
   server.sendContent("]");
-  server.sendContent(""); // Clean termination
+  server.sendContent("");  // Clean termination
 }
 
 void handleAddTemporarySchedule() {
@@ -2914,10 +2983,12 @@ void handleDeleteTemporarySchedule() {
 }
 
 void handleGetCalibrationSettings() {
-  char buf[128];
+  char buf[160];
   snprintf(buf, sizeof(buf),
-           "{\"internalOffset\":%.2f,\"externalOffset\":%.2f,\"externalHumidityOffset\":%.2f}",
-           sensorCalibration.internalOffset, sensorCalibration.externalOffset, sensorCalibration.externalHumidityOffset);
+           "{\"internalOffset\":%.2f,\"externalOffset\":%.2f,\"internalEnabled\":%s,\"externalEnabled\":%s}",
+           sensorCalibration.internalOffset, sensorCalibration.externalOffset,
+           sensorCalibration.internalEnabled ? "true" : "false",
+           sensorCalibration.externalEnabled ? "true" : "false");
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", buf);
 }
@@ -2929,16 +3000,60 @@ void handleSaveCalibrationSettings() {
     if (!error) {
       float intOff = doc["internalOffset"];
       float extOff = doc["externalOffset"];
-      float humOff = doc.containsKey("externalHumidityOffset") ? (float)doc["externalHumidityOffset"] : 0.0f;
+      bool intEn = doc.containsKey("internalEnabled") ? (bool)doc["internalEnabled"] : sensorCalibration.internalEnabled;
+      bool extEn = doc.containsKey("externalEnabled") ? (bool)doc["externalEnabled"] : sensorCalibration.externalEnabled;
 
-      if (intOff >= -10.0f && intOff <= 10.0f && extOff >= -10.0f && extOff <= 10.0f && humOff >= -100.0f && humOff <= 100.0f) {
+      if (intOff >= -10.0f && intOff <= 10.0f && extOff >= -10.0f && extOff <= 10.0f) {
+        bool wasIntEn = sensorCalibration.internalEnabled;
+        bool wasExtEn = sensorCalibration.externalEnabled;
+
         sensorCalibration.internalOffset = intOff;
         sensorCalibration.externalOffset = extOff;
-        sensorCalibration.externalHumidityOffset = humOff;
+        sensorCalibration.internalEnabled = intEn;
+        sensorCalibration.externalEnabled = extEn;
         saveCalibrationSettings();
+
+        if (!intEn) {
+          waterPoller.state = DS_IDLE;
+          waterPoller.consecutiveFailures = 0;
+          waterPoller.forcePoll = false;
+        } else if (!wasIntEn) {
+          waterPoller.forcePoll = true;
+        }
+
+        if (!extEn) {
+          ambientPoller.state = DS_IDLE;
+          ambientPoller.consecutiveFailures = 0;
+          ambientPoller.forcePoll = false;
+        } else if (!wasExtEn) {
+          ambientPoller.forcePoll = true;
+        }
+
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          if (!intEn) {
+            sysState.activeErrors &= ~ERR_TEMP_INT;
+            sysState.acknowledgedErrors &= ~ERR_TEMP_INT;
+          }
+          if (!extEn) {
+            sysState.activeErrors &= ~ERR_TEMP_EXT;
+            sysState.acknowledgedErrors &= ~ERR_TEMP_EXT;
+          }
+          if (intEn && sysState.internalRaw != 0.0f) {
+            sysState.waterTemp = sysState.internalRaw + intOff;
+          }
+          if (extEn && sysState.externalRaw != 0.0f) {
+            sysState.externalTemp = sysState.externalRaw + extOff;
+          }
+          xSemaphoreGive(stateMutex);
+        }
+
+        requestWsBroadcast();
+        requestOledUpdate();
+
         server.send(200, "application/json", "{\"status\":\"success\"}");
         char lBuf[96];
-        snprintf(lBuf, sizeof(lBuf), "Sensor calibration updated: Int=%.2f, Ext=%.2f, Hum=%.2f", intOff, extOff, humOff);
+        snprintf(lBuf, sizeof(lBuf), "Sensor control updated: Int=%.2f (%s), Ext=%.2f (%s)",
+                 intOff, intEn ? "ON" : "OFF", extOff, extEn ? "ON" : "OFF");
         storeLogEntry(lBuf);
         return;
       } else {
@@ -2951,18 +3066,19 @@ void handleSaveCalibrationSettings() {
 }
 
 void handleGetRawTemperatureData() {
-  float intRaw = 0.0f, extRaw = 0.0f, humRaw = 0.0f;
+  float intRaw = 0.0f, extRaw = 0.0f;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     intRaw = sysState.internalRaw;
     extRaw = sysState.externalRaw;
-    humRaw = sysState.externalHumRaw;
     xSemaphoreGive(stateMutex);
   }
 
-  char buf[128];
+  char buf[160];
   snprintf(buf, sizeof(buf),
-           "{\"internalRaw\":%.2f,\"externalRaw\":%.2f,\"externalHumRaw\":%.2f}",
-           intRaw, extRaw, humRaw);
+           "{\"internalRaw\":%.2f,\"externalRaw\":%.2f,\"internalEnabled\":%s,\"externalEnabled\":%s}",
+           intRaw, extRaw,
+           sensorCalibration.internalEnabled ? "true" : "false",
+           sensorCalibration.externalEnabled ? "true" : "false");
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", buf);
 }
@@ -3231,7 +3347,7 @@ void handleGetIpAllowlist() {
   }
 
   server.sendContent("]");
-  server.sendContent(""); // Clean termination
+  server.sendContent("");  // Clean termination
 }
 
 void handleSaveIpAllowlist() {
@@ -3285,8 +3401,8 @@ void handleWifiScan() {
   }
 
   server.sendContent("]");
-  server.sendContent(""); // Clean termination
-  WiFi.scanDelete();      // Free internal scan list from heap
+  server.sendContent("");  // Clean termination
+  WiFi.scanDelete();       // Free internal scan list from heap
 }
 
 void handleGetWifiConfig() {
@@ -3552,14 +3668,17 @@ void handleApiStatus() {
              t.tm_hour, t.tm_min, t.tm_sec);
   }
 
-  char json[384];
+  char json[416];
   snprintf(json, sizeof(json),
-           "{\"internal_c\":%.2f,\"external_c\":%.2f,\"external_hum\":%.2f,"
+           "{\"internal_c\":%.2f,\"external_c\":%.2f,"
+           "\"internal_enabled\":%s,\"external_enabled\":%s,"
            "\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
            "\"override1\":%s,\"override2\":%s,"
            "\"active_errors\":%u,\"acknowledged_errors\":%u,"
            "\"time_synced\":%s,\"timestamp\":%s}",
-           s.waterTemp, s.externalTemp, s.externalHumidity,
+           s.waterTemp, s.externalTemp,
+           sensorCalibration.internalEnabled ? "true" : "false",
+           sensorCalibration.externalEnabled ? "true" : "false",
            (s.relay1State || s.overrideRelay1) ? "true" : "false",
            (s.relay2State || s.overrideRelay2) ? "true" : "false",
            (s.relay3State || s.overrideRelay1) ? "true" : "false",
@@ -3694,7 +3813,8 @@ void setup() {
   // Sensors Setup
   sensors.begin();
   sensors.setWaitForConversion(false);
-  externalSensors.setup(EXTERNAL_DHT_PIN, DHTesp::DHT22);
+  externalSensors.begin();
+  externalSensors.setWaitForConversion(false);
 
   // I2C Bus Clean & Init with Fast Mode 400kHz
   recoverI2CBus();
@@ -3720,22 +3840,24 @@ void setup() {
   }
 
   // Initial sensor conversion wait to avoid 85.0°C scratchpad read
-  sensors.requestTemperatures();
-  delay(750);
-  float initialTemp = sensors.getTempCByIndex(0);
-  if (initialTemp != DEVICE_DISCONNECTED_C && initialTemp > -50.0f && initialTemp < 110.0f && initialTemp != 85.0f) {
-    sysState.waterTemp = initialTemp + sensorCalibration.internalOffset;
-    sysState.internalRaw = initialTemp;
-  }
-  TempAndHumidity initialDht = externalSensors.getTempAndHumidity();
-  if (externalSensors.getStatus() == DHTesp::ERROR_NONE &&
-      !isnan(initialDht.temperature) && !isnan(initialDht.humidity) &&
-      initialDht.temperature >= -40.0f && initialDht.temperature <= 80.0f &&
-      initialDht.humidity >= 0.0f && initialDht.humidity <= 100.0f) {
-    sysState.externalTemp = initialDht.temperature + sensorCalibration.externalOffset;
-    sysState.externalHumidity = initialDht.humidity + sensorCalibration.externalHumidityOffset;
-    sysState.externalRaw = initialDht.temperature;
-    sysState.externalHumRaw = initialDht.humidity;
+  if (sensorCalibration.internalEnabled || sensorCalibration.externalEnabled) {
+    if (sensorCalibration.internalEnabled) sensors.requestTemperatures();
+    if (sensorCalibration.externalEnabled) externalSensors.requestTemperatures();
+    delay(750);
+    if (sensorCalibration.internalEnabled) {
+      float initialTemp = sensors.getTempCByIndex(0);
+      if (isValidDs18b20Temp(initialTemp)) {
+        sysState.waterTemp = initialTemp + sensorCalibration.internalOffset;
+        sysState.internalRaw = initialTemp;
+      }
+    }
+    if (sensorCalibration.externalEnabled) {
+      float initialExtTemp = externalSensors.getTempCByIndex(0);
+      if (isValidDs18b20Temp(initialExtTemp)) {
+        sysState.externalTemp = initialExtTemp + sensorCalibration.externalOffset;
+        sysState.externalRaw = initialExtTemp;
+      }
+    }
   }
 
   // Register WebServer routes
@@ -4219,9 +4341,7 @@ void mainControlLoop(void* parameter) {
 
           // Auto-Reboot Check
           if (autoRebootConfig.enabled && millis() > 60000) {
-            if (autoRebootConfig.days[timeinfo.tm_wday] &&
-                timeinfo.tm_hour == autoRebootConfig.hour &&
-                timeinfo.tm_min == autoRebootConfig.minute) {
+            if (autoRebootConfig.days[timeinfo.tm_wday] && timeinfo.tm_hour == autoRebootConfig.hour && timeinfo.tm_min == autoRebootConfig.minute) {
               if (lastRebootCheckDay != timeinfo.tm_mday) {
                 storeLogEntry("Scheduled Auto-Reboot triggering...");
                 flushLogsToFs();

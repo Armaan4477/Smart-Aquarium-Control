@@ -351,14 +351,18 @@ def get_temperature_latest():
         return jsonify({"error": "No data yet"}), 404
     
     result = _row_to_dict(row)
-    
-    # If sensors are in an error state, do not return the stale temperature/humidity
+
+    int_enabled = bool(result.get("internal_enabled", 1))
+    ext_enabled = bool(result.get("external_enabled", 1))
+    result["internal_enabled"] = int_enabled
+    result["external_enabled"] = ext_enabled
+
+    # If sensors are disabled or in an error state, do not return stale temperatures
     active_errs = result.get("active_errors") or 0
-    if active_errs & (1 << 2):
+    if not int_enabled or (active_errs & (1 << 2)):
         result["internal_c"] = None
-    if active_errs & (1 << 3):
+    if not ext_enabled or (active_errs & (1 << 3)):
         result["external_c"] = None
-        result["external_hum"] = None
 
     result["is_offline"]     = collector.uptime_state.get("is_offline", False)
     result["uptime_pending"] = collector.uptime_state.get("uptime_pending", False)
@@ -369,7 +373,7 @@ def get_temperature_latest():
 @app.get("/temperature/range")
 def get_temperature_range():
     """
-    Return min/max/avg temperatures and humidity over a time window.
+    Return min/max/avg temperatures over a time window.
     Query params:
       hours=N    look-back window in hours (default 24, max 720)
     """
@@ -386,10 +390,7 @@ def get_temperature_range():
                    AVG(internal_c)   AS internal_avg,
                    MIN(external_c)   AS external_min,
                    MAX(external_c)   AS external_max,
-                   AVG(external_c)   AS external_avg,
-                   MIN(external_hum) AS humidity_min,
-                   MAX(external_hum) AS humidity_max,
-                   AVG(external_hum) AS humidity_avg
+                   AVG(external_c)   AS external_avg
                FROM status_readings
                WHERE collected_at > ?""",
             (since,),
@@ -397,7 +398,7 @@ def get_temperature_range():
     result = _row_to_dict(row)
     result["window_hours"] = hours
     # round averages
-    for key in ("internal_avg", "external_avg", "humidity_avg"):
+    for key in ("internal_avg", "external_avg"):
         if result.get(key) is not None:
             result[key] = round(result[key], 2)
     return jsonify(result)

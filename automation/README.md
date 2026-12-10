@@ -12,15 +12,15 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 - **Advanced Scheduling System**:
   - **Regular Schedules**: Recurring day-of-week ON/OFF schedules with automatic conflict detection, safely stored in EEPROM.
   - **Temporary Schedules**: One-time, auto-expiring schedules (up to 2 per relay) for ad-hoc equipment control.
-- **Precision Temperature and Humidity Monitoring**:
-  - Water temperature sensor (DS18B20) and Ambient temperature/humidity sensor (DHT22).
-  - Software-based sensor calibration with offsets saved to EEPROM for high accuracy.
+- **Precision Temperature Monitoring**:
+  - Dual DS18B20 temperature sensors (Water temperature and Ambient temperature).
+  - Per-sensor enable/disable toggles and software-based calibration offsets saved to EEPROM.
 - **4-Channel Relay Control**:
   - **Relay 1**: Wave Maker
   - **Relay 2**: Main Light (supports startup color-cycle sequences)
   - **Relay 3**: Air Pump
   - **Relay 4**: Secondary Light Control (synchronized with Relay 2)
-- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features customizable display schedules, physical override modes to prevent light pollution, dynamic error state visualization (blinking "E" for active errors, "--" for acknowledged errors), and smart dirty-frame rendering over a mutex-guarded I2C bus.
+- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features a dynamic layout (50/50 split when both sensors are enabled, auto-expanding to full-screen larger text when only one sensor is enabled, or `OFF` when both are disabled), customizable display schedules, physical override modes to prevent light pollution, dynamic error state visualization (blinking `E`/`ERR` for active errors, `--` for acknowledged errors), and smart dirty-frame rendering over a mutex-guarded I2C bus.
 - **Physical Manual Overrides with Absolute Priority**: Hardware switches to immediately bypass automation regardless of software schedules or active Feeding Mode:
   - **Switch 1**: Overrides Wave Maker (Relay 1) & Air Pump (Relay 3)
   - **Switch 2**: Overrides Main Light (Relay 2 & 4)
@@ -36,7 +36,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 
 - **Microcontroller**: ESP32 Development Board
 - **Relays**: 4-Channel Relay Module (5V/3.3V compatible)
-- **Sensors**: 1x DS18B20 Temperature Sensor (Waterproof recommended for water temperature), 1x DHT22 Temperature/Humidity Sensor, and 1x DS1307 RTC Module (I2C)
+- **Sensors**: 2x DS18B20 Temperature Sensors (1x Waterproof recommended for water temperature, 1x for ambient temperature), and 1x DS1307 RTC Module (I2C)
 - **Display**: 128x64 I2C OLED Display (SH1106)
 - **Inputs/Outputs**: 
   - 2x Physical Switches (for manual overrides)
@@ -58,7 +58,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 | **Switch 2 (Override 2)** | `GPIO 32` | Connect to GND via switch |
 | **Status / Error LED** | `GPIO 4` | NeoPixel WS2812B RGB Data |
 | **Water Temp Sensor** | `GPIO 26` | Requires 4.7kΩ pull-up resistor |
-| **Ambient DHT22 Sensor** | `GPIO 27` | Measures ambient temp & humidity |
+| **Ambient Temp Sensor** | `GPIO 27` | DS18B20 ambient temp (requires 4.7kΩ pull-up resistor) |
 | **I2C SDA** | `GPIO 21` | I2C Data (Shared by OLED and DS1307 RTC) |
 | **I2C SCL** | `GPIO 22` | I2C Clock (Shared by OLED and DS1307 RTC) |
 
@@ -76,13 +76,12 @@ This directory contains the firmware for the ESP32-based hardware controller. It
    - `ArduinoJson`, `EEPROM`, `LittleFS`, `WiFiClientSecure`
    - `ReadyMail` (for SMTP emails)
    - `OneWire`, `DallasTemperature`
-   - `DHT sensor library for ESPx` (`DHTesp`)
    - `TimeLib`, `Ticker`, `RTClib` (for DS1307 RTC)
    - `Adafruit GFX Library`, `Adafruit SH110X` (for OLED)
    - `Update` (for OTA updates)
 4. **Review Deployment Settings**: 
-   - Update the `allowedIPs` list to match your local network devices.
-   - Adjust sensor addresses (`sensorAddress`, `externalSensorAddress`).
+   - Update the `allowedIPs` list in the Web UI (Device Settings) to match your local network devices if needed.
+   - Use the **Sensor Control** page (`/tempcontrol`) after flashing to enable/disable individual DS18B20 sensors or adjust calibration offsets.
 5. **Configure Board & Upload**: 
    - Board: `ESP32 Dev Module` (or your specific ESP32 board).
    - **Partition Scheme**: Select **`Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)`** (`min_spiffs`) to ensure adequate space for dual-partition OTA updates and rollbacks.
@@ -101,7 +100,7 @@ The intuitive web dashboard provides complete control over your aquarium (includ
 - **Device Settings**: A central hub to manage system configuration, hardware setup, security, and maintenance, including syncing time, scheduled auto-reboots, and factory resets.
 - **Schedules**: Create and manage recurring weekly schedules.
 - **Temp Schedules**: Set up one-time, expiring temporary schedules.
-- **Temp Control**: Monitor raw temperature data and calibrate water/ambient sensors.
+- **Sensor Control**: Monitor raw temperature data, enable/disable individual sensors, and calibrate water/ambient sensors.
 - **WiFi Config**: Manage Wi-Fi credentials and connection settings directly from the web interface. Features network scanning and dynamic AP fallback management.
 - **Auth Config**: Update Web UI login credentials (default is `Admin` / `Admin`, saved persistently to EEPROM).
 - **Email Config**: Manage SMTP email credentials directly from the web interface (saved persistently to EEPROM).

@@ -341,7 +341,7 @@ const char deviceSettingsPage[] PROGMEM = R"html(
             
             <h4 class="section-subtitle">Hardware Setup</h4>
             <div class="navigation-buttons">
-                <button class="nav-button" onclick="showTempControl()">Sensor Calibration</button>
+                <button class="nav-button" onclick="showTempControl()">Sensor Control</button>
                 <button class="nav-button" onclick="showDisplayCtrl()">Display Control</button>
             </div>
 

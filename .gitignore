@@ -2,3 +2,4 @@
 /automation/build
 aquarium_backup.json
 release.md
+/rpi-collector/__pycache__

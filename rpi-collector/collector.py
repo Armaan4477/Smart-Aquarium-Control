@@ -101,22 +101,29 @@ def _poll_status():
         uptime_sec = uptime_state["rpi_uptime_seconds"]
         uptime_days = uptime_sec // 86400
 
+        int_enabled = bool(data.get("internal_enabled", True))
+        ext_enabled = bool(data.get("external_enabled", True))
+        internal_c  = data.get("internal_c") if int_enabled else None
+        external_c  = data.get("external_c") if ext_enabled else None
+
         with db.get_conn() as conn:
             conn.execute(
                 """INSERT INTO status_readings
                        (collected_at, esp32_time,
-                        internal_c, external_c, external_hum,
+                        internal_c, external_c,
+                        internal_enabled, external_enabled,
                         relay1, relay2, relay3,
                         override1, override2,
                         active_errors, acknowledged_errors,
                         uptime_seconds, uptime_days, time_synced)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     now,
                     data.get("timestamp"),
-                    data.get("internal_c"),
-                    data.get("external_c"),
-                    data.get("external_hum"),
+                    internal_c,
+                    external_c,
+                    1 if int_enabled else 0,
+                    1 if ext_enabled else 0,
                     1 if data.get("relay1")         else 0,
                     1 if data.get("relay2")         else 0,
                     1 if data.get("relay3")         else 0,
@@ -130,9 +137,9 @@ def _poll_status():
                 ),
             )
         last_status_poll = {"time": now, "ok": True, "error": None}
-        log.debug("Status stored: %.2f°C int / %.2f°C ext / %.1f%% hum",
-                  data.get("internal_c", 0), data.get("external_c", 0),
-                  data.get("external_hum", 0))
+        int_log = f"{internal_c:.2f}°C" if internal_c is not None else "Disabled"
+        ext_log = f"{external_c:.2f}°C" if external_c is not None else "Disabled"
+        log.debug("Status stored: %s int / %s ext", int_log, ext_log)
 
     except Exception as exc:
         log.error("DB write error (status): %s", exc)

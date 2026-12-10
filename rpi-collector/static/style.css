@@ -275,29 +275,10 @@ main {
     letter-spacing: -1px;
 }
 
-/* Humidity sub-row inside External Sensor card */
-.sensor-sub-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: rgba(251, 146, 60, 0.06);
-    border: 1px solid rgba(251, 146, 60, 0.15);
-    border-radius: 8px;
-    padding: 0.4rem 0.75rem;
-    margin-top: 0.25rem;
-}
-.sensor-sub-label {
-    display: flex;
-    align-items: center;
-    font-size: 0.78rem;
+.sensor-value-disabled {
+    font-size: 1.8rem;
     color: var(--text-secondary);
-    font-weight: 600;
-}
-.sensor-sub-value {
-    font-size: 1.1rem;
-    font-weight: 700;
-    color: #fb923c;
-    letter-spacing: -0.3px;
+    letter-spacing: 0;
 }
 
 /* ── Relays card ─────────────────────────────────────────────── */
