@@ -113,6 +113,16 @@ const char displayCtrlPage[] PROGMEM = R"html(
             background-color: var(--primary-dark) !important;
             color: white !important;
         }
+        [data-theme="dark"] .override-btn.active-ambient {
+            background-color: #0d3b4c !important;
+            color: #29b6f6 !important;
+            border-color: #29b6f6 !important;
+        }
+        [data-theme="dark"] .override-btn.active-both {
+            background-color: #2a1b4e !important;
+            color: #b388ff !important;
+            border-color: #b388ff !important;
+        }
 
         [data-theme="dark"] #clearErrorBtn,
         [data-theme="dark"] .dismiss-btn {
@@ -277,6 +287,12 @@ const char displayCtrlPage[] PROGMEM = R"html(
             gap: 12px;
             margin-top: 4px;
         }
+        .sensor-override-group {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 12px;
+            margin-top: 4px;
+        }
         .override-btn {
             padding: 14px 8px;
             border: 2px solid transparent;
@@ -292,6 +308,34 @@ const char displayCtrlPage[] PROGMEM = R"html(
         .override-btn.active-schedule { background: var(--primary-light); border-color: var(--primary-color); color: var(--primary-dark); }
         .override-btn.active-on       { background: #e8f5e9; border-color: var(--success-color); color: #2e7d32; }
         .override-btn.active-off      { background: #fce4ec; border-color: var(--error-color);   color: #c62828; }
+        .override-btn.active-ambient  { background: #e1f5fe; border-color: var(--accent-color);  color: #0277bd; }
+        .override-btn.active-both     { background: #ede7f6; border-color: #7e57c2;              color: #4527a0; }
+        /* Brightness slider */
+        .brightness-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 12px;
+        }
+        .brightness-value {
+            font-size: 1.1rem;
+            font-weight: 700;
+            color: var(--primary-color);
+        }
+        .brightness-slider {
+            width: 100%;
+            height: 8px;
+            accent-color: var(--primary-color);
+            cursor: pointer;
+            background: transparent !important;
+        }
+        .brightness-ticks {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 8px;
+            font-size: 0.78rem;
+            color: var(--text-light);
+        }
         /* Save button */
         .save-btn {
             width: 100%;
@@ -328,8 +372,12 @@ const char displayCtrlPage[] PROGMEM = R"html(
         #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
         #toast.success { background: var(--success-color); }
         #toast.error   { background: var(--error-color); }
+        @media (max-width: 768px) {
+            .sensor-override-group { grid-template-columns: 1fr 1fr; }
+        }
         @media (max-width: 600px) {
             .override-group { grid-template-columns: 1fr; }
+            .sensor-override-group { grid-template-columns: 1fr; }
             .form-row { flex-direction: column; align-items: stretch; }
         }
 
@@ -395,9 +443,9 @@ const char displayCtrlPage[] PROGMEM = R"html(
     </style>
 </head>
 <body>
-    <header>
+        <header>
         <h1>Display Control</h1>
-        <p>Manage OLED display on/off schedule</p>
+        <p>Manage OLED display schedule, layout, and brightness</p>
     </header>
     <div class="container">
         <div class="header-actions">
@@ -412,16 +460,44 @@ const char displayCtrlPage[] PROGMEM = R"html(
                 <span class="status-badge" id="displayBadge">...</span>
             </div>
             <div class="mode-label" id="modeLabel">Loading...</div>
+            <div class="mode-label" id="sensorModeLabel" style="margin-top:4px;">Layout: Loading...</div>
+            <div class="mode-label" id="brightnessLabel" style="margin-top:4px;">Brightness: Loading...</div>
         </div>
 
-        <!-- Override Card -->
+        <!-- Display Power Override Card -->
         <div class="card">
-            <h3>Override</h3>
-            <p style="color:var(--text-light);font-size:0.9rem;margin-bottom:16px;">Instantly control the display, or let the schedule decide.</p>
+            <h3>Display Power Override</h3>
+            <p style="color:var(--text-light);font-size:0.9rem;margin-bottom:16px;">Instantly turn the OLED screen ON or OFF, or let the schedule decide.</p>
             <div class="override-group">
                 <button class="override-btn" id="btn-follow" onclick="setOverride(0)">Follow Schedule</button>
                 <button class="override-btn" id="btn-on"     onclick="setOverride(1)">Force ON</button>
                 <button class="override-btn" id="btn-off"    onclick="setOverride(2)">Force OFF</button>
+            </div>
+        </div>
+
+        <!-- Sensor Display Override Card -->
+        <div class="card">
+            <h3>Sensor Display Override</h3>
+            <p style="color:var(--text-light);font-size:0.9rem;margin-bottom:16px;">Choose which sensor(s) to display on the OLED screen, or keep Dynamic auto-layout.</p>
+            <div class="sensor-override-group">
+                <button class="override-btn" id="btn-sensor-dynamic" onclick="setSensorOverride(0)">Dynamic</button>
+                <button class="override-btn" id="btn-sensor-water"   onclick="setSensorOverride(1)">Force Water</button>
+                <button class="override-btn" id="btn-sensor-ambient" onclick="setSensorOverride(2)">Force Ambient</button>
+                <button class="override-btn" id="btn-sensor-both"    onclick="setSensorOverride(3)">Force Both</button>
+            </div>
+        </div>
+
+        <!-- Display Brightness Card -->
+        <div class="card">
+            <h3>Display Brightness</h3>
+            <div class="brightness-header">
+                <span style="color:var(--text-light);font-size:0.9rem;">Adjust OLED contrast level (10% – 100%).</span>
+                <span class="brightness-value" id="brightnessValue">100%</span>
+            </div>
+            <input type="range" class="brightness-slider" id="brightnessSlider" min="10" max="100" step="10" value="100">
+            <div class="brightness-ticks">
+                <span>10%</span><span>20%</span><span>30%</span><span>40%</span><span>50%</span>
+                <span>60%</span><span>70%</span><span>80%</span><span>90%</span><span>100%</span>
             </div>
         </div>
 
@@ -446,8 +522,10 @@ const char displayCtrlPage[] PROGMEM = R"html(
     <script>
         let currentData = {};
         let isEditing = false;
+        let isSlidingBrightness = false;
 
-        const modeNames = ['Following schedule', 'Forced ON', 'Forced OFF'];
+        const modeNames = ['Power: Following schedule', 'Power: Forced ON', 'Power: Forced OFF'];
+        const sensorModeNames = ['Layout: Dynamic (Auto)', 'Layout: Forced Water Only', 'Layout: Forced Ambient Only', 'Layout: Forced Both (50/50)'];
 
         function pad(n) { return String(n).padStart(2, '0'); }
 
@@ -464,12 +542,25 @@ const char displayCtrlPage[] PROGMEM = R"html(
             const badge = document.getElementById('displayBadge');
             badge.textContent = d.displayOn ? 'ON' : 'OFF';
             badge.className = 'status-badge ' + (d.displayOn ? 'on' : 'off');
-            // Mode label
+            // Mode labels
             document.getElementById('modeLabel').textContent = modeNames[d.overrideMode] || '';
-            // Override buttons
+            const sm = d.sensorDisplayMode !== undefined ? d.sensorDisplayMode : 0;
+            document.getElementById('sensorModeLabel').textContent = sensorModeNames[sm] || '';
+            const br = d.brightness !== undefined ? d.brightness : 100;
+            document.getElementById('brightnessLabel').textContent = 'Brightness: ' + br + '%';
+            if (!isSlidingBrightness) {
+                document.getElementById('brightnessSlider').value = br;
+                document.getElementById('brightnessValue').textContent = br + '%';
+            }
+            // Display power override buttons
             document.getElementById('btn-follow').className = 'override-btn' + (d.overrideMode === 0 ? ' active-schedule' : '');
             document.getElementById('btn-on').className     = 'override-btn' + (d.overrideMode === 1 ? ' active-on'       : '');
             document.getElementById('btn-off').className    = 'override-btn' + (d.overrideMode === 2 ? ' active-off'      : '');
+            // Sensor display override buttons
+            document.getElementById('btn-sensor-dynamic').className = 'override-btn' + (sm === 0 ? ' active-schedule' : '');
+            document.getElementById('btn-sensor-water').className   = 'override-btn' + (sm === 1 ? ' active-on'       : '');
+            document.getElementById('btn-sensor-ambient').className = 'override-btn' + (sm === 2 ? ' active-ambient'  : '');
+            document.getElementById('btn-sensor-both').className    = 'override-btn' + (sm === 3 ? ' active-both'     : '');
             // Schedule fields
             if (!isEditing) {
                 document.getElementById('onTime').value  = pad(d.onHour)  + ':' + pad(d.onMinute);
@@ -493,12 +584,57 @@ const char displayCtrlPage[] PROGMEM = R"html(
             .then(r => r.json())
             .then(d => {
                 if (d.status === 'success') {
-                    showToast('Override updated', 'success');
+                    showToast('Display power override updated', 'success');
                     setTimeout(loadData, 400);
                 } else { showToast('Error: ' + (d.error || 'unknown'), 'error'); }
             })
             .catch(() => showToast('Request failed', 'error'));
         }
+
+        function setSensorOverride(mode) {
+            fetch('/display/schedule/save', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sensorDisplayMode: mode })
+            })
+            .then(r => r.json())
+            .then(d => {
+                if (d.status === 'success') {
+                    showToast('Sensor display override updated', 'success');
+                    setTimeout(loadData, 400);
+                } else { showToast('Error: ' + (d.error || 'unknown'), 'error'); }
+            })
+            .catch(() => showToast('Request failed', 'error'));
+        }
+
+        function setBrightness(val) {
+            fetch('/display/schedule/save', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ brightness: parseInt(val, 10) })
+            })
+            .then(r => r.json())
+            .then(d => {
+                isSlidingBrightness = false;
+                if (d.status === 'success') {
+                    showToast('Display brightness set to ' + val + '%', 'success');
+                    setTimeout(loadData, 400);
+                } else { showToast('Error: ' + (d.error || 'unknown'), 'error'); }
+            })
+            .catch(() => {
+                isSlidingBrightness = false;
+                showToast('Request failed', 'error');
+            });
+        }
+
+        const brightnessSlider = document.getElementById('brightnessSlider');
+        brightnessSlider.addEventListener('input', () => {
+            isSlidingBrightness = true;
+            document.getElementById('brightnessValue').textContent = brightnessSlider.value + '%';
+        });
+        brightnessSlider.addEventListener('change', () => {
+            setBrightness(brightnessSlider.value);
+        });
 
         function saveSchedule() {
             const onParts  = document.getElementById('onTime').value.split(':');

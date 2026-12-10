@@ -6,7 +6,13 @@ This document outlines the major version rewrites, feature additions and histori
 
 ## v20.x (Jul - Dec 2026)
 
-### v20.9.0 (10 Dec 2026) *(Current)*
+### v20.9.1 (10 Dec 2026) *(Current)*
+- **OLED Sensor Display Override & Brightness Control**:
+  - Added `sensorDisplayMode` (`0 = Dynamic`, `1 = Force Water`, `2 = Force Ambient`, `3 = Force Both`) and `sensorModeMagic` (`0xD2`), plus `brightness` (`10%–100%` in 10% steps) and `brightnessMagic` (`0xB1`) inside `DisplaySchedule` while preserving the 24-byte EEPROM layout and migrating existing display schedules safely.
+  - Updated `updateOLED()` and `drawOledSingleSensor()` so users can force single-sensor full-screen layouts (`Force Water` / `Force Ambient`), force the 50/50 split (`Force Both`), keep `Dynamic` auto-layout, and adjust SH1106 OLED contrast (`display.setContrast()`).
+  - Updated Display Control (`/displayctrl`) with **Display Power Override** (`Follow Schedule`, `Force ON`, `Force OFF`), **Sensor Display Override** (`Dynamic`, `Force Water`, `Force Ambient`, `Force Both`), and a **Display Brightness** (`10%–100%`) slider, plus Backup/Restore support and updated READMEs.
+
+### v20.9.0 (10 Dec 2026)
 - **Dual DS18B20 Temperature Architecture & Humidity Removal**:
   - Replaced the ambient DHT22 (`GPIO 27`) sensor and `DHTesp` driver with a second DS18B20 OneWire bus (`EXTERNAL_ONE_WIRE_BUS` on `GPIO 27`) using a shared non-blocking 2-phase poller (`pollDs18b20Channel`).
   - Removed humidity tracking, calibration offsets, UI cards/charts, and email fields across the ESP32 firmware (`automation/`) and the RPi Docker collector (`rpi-collector/`).

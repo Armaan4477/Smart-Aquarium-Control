@@ -25,7 +25,7 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.9.0"
+#define FIRMWARE_VERSION "V20.9.1"
 #define FIRMWARE_DATE "10/12/2026"
 
 #include "page_main.h"
@@ -166,13 +166,18 @@ struct CalibrationData {
 
 struct DisplaySchedule {
   uint8_t magic;
+  uint8_t brightness;       // 10..100 (step 10), stored in former alignment padding
+  uint8_t brightnessMagic;  // 0xB1 marks initialized brightness; preserves 24-byte layout
   int onHour;
   int onMinute;
   int offHour;
   int offMinute;
   uint8_t overrideMode;  // 0=schedule, 1=always on, 2=always off
   bool enabled;
+  uint8_t sensorDisplayMode;  // 0=dynamic, 1=force water, 2=force ambient, 3=force both
+  uint8_t sensorModeMagic;    // 0xD2 marks initialized sensorDisplayMode; preserves 24-byte EEPROM layout
 };
+static_assert(sizeof(DisplaySchedule) == 24, "DisplaySchedule EEPROM layout size changed");
 
 struct EmailConfig {
   uint8_t magic;
@@ -262,7 +267,7 @@ WifiConfig wifiConfig;
 NtpConfig ntpConfig;
 AutoRebootConfig autoRebootConfig;
 CalibrationData sensorCalibration = { 0.0f, 0.0f, true, true, 0xC1, 0 };
-DisplaySchedule displaySchedule = { 0xDA, 8, 0, 22, 0, 0, true };
+DisplaySchedule displaySchedule = { 0xDA, 100, 0xB1, 8, 0, 22, 0, 0, true, 0, 0xD2 };
 EmailConfig emailConfig = { 0xE2, false, "", "", "" };
 DockerConfig dockerConfig = { 0xD1, false };
 ThemeConfig themeConfig = { 0xDC, false };
@@ -899,14 +904,18 @@ void drawOledHalfSensor(int xOffset, const char* label, int labelX,
   }
 }
 
-void drawOledSingleSensor(const char* label, float temp, bool activeErr, bool ackErr, bool blinkState) {
+void drawOledSingleSensor(const char* label, bool enabled, float temp, bool activeErr, bool ackErr, bool blinkState) {
   display.setTextSize(2);
   int labelW = strlen(label) * 12;
   display.setCursor(max(0, (SCREEN_WIDTH - labelW) / 2), 0);
   display.print(label);
   display.drawFastHLine(0, 18, SCREEN_WIDTH, SH110X_WHITE);
 
-  if (activeErr) {
+  if (!enabled) {
+    display.setTextSize(4);
+    display.setCursor(28, 26);
+    display.print("OFF");
+  } else if (activeErr) {
     if (blinkState) {
       display.setTextSize(4);
       display.setCursor(28, 26);
@@ -934,6 +943,11 @@ void drawOledSingleSensor(const char* label, float temp, bool activeErr, bool ac
   }
 }
 
+inline uint8_t oledContrastForPercent(uint8_t pct) {
+  int clamped = constrain((int)pct, 10, 100);
+  return (uint8_t)((clamped * 255) / 100);
+}
+
 void updateOLED(bool forceRedraw) {
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -947,6 +961,8 @@ void updateOLED(bool forceRedraw) {
   static float lastRenderedExt = -999.0f;
   static bool lastRenderedIntEn = true;
   static bool lastRenderedExtEn = true;
+  static uint8_t lastRenderedSensorMode = 0xFF;
+  static uint8_t lastRenderedBrightness = 0xFF;
   static uint16_t lastRenderedActiveErr = 0xFFFF;
   static uint16_t lastRenderedAckErr = 0xFFFF;
   static bool lastRenderedOledState = false;
@@ -954,12 +970,19 @@ void updateOLED(bool forceRedraw) {
 
   bool intEn = sensorCalibration.internalEnabled;
   bool extEn = sensorCalibration.externalEnabled;
+  uint8_t sensorMode = displaySchedule.sensorDisplayMode;
+  uint8_t brightness = displaySchedule.brightness;
 
-  bool stateChanged = forceRedraw || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
+  bool stateChanged = forceRedraw || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (sensorMode != lastRenderedSensorMode) || (brightness != lastRenderedBrightness) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
 
   if (!stateChanged) return;
 
   if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+  if (forceRedraw || brightness != lastRenderedBrightness) {
+    display.setContrast(oledContrastForPercent(brightness));
+    lastRenderedBrightness = brightness;
+  }
 
   if (!s.oledPhysicalState) {
     if (lastRenderedOledState) {
@@ -973,21 +996,27 @@ void updateOLED(bool forceRedraw) {
 
   display.clearDisplay();
 
-  if (intEn != extEn) {
-    // Single active sensor: expand to occupy the full 128x64 OLED
-    if (intEn) {
-      drawOledSingleSensor("WATER", s.waterTemp,
-                           (s.activeErrors & ERR_TEMP_INT) != 0,
-                           (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
-                           s.oledBlinkState);
-    } else {
-      drawOledSingleSensor("AMBIENT", s.externalTemp,
-                           (s.activeErrors & ERR_TEMP_EXT) != 0,
-                           (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
-                           s.oledBlinkState);
-    }
+  // Resolve effective layout: 1=Water single, 2=Ambient single, 3=50/50 split
+  uint8_t effectiveLayout = 3;
+  if (sensorMode == 1) {
+    effectiveLayout = 1;
+  } else if (sensorMode == 2) {
+    effectiveLayout = 2;
+  } else if (sensorMode == 0 && (intEn != extEn)) {
+    effectiveLayout = intEn ? 1 : 2;
+  }
+
+  if (effectiveLayout == 1) {
+    drawOledSingleSensor("WATER", intEn, s.waterTemp,
+                         (s.activeErrors & ERR_TEMP_INT) != 0,
+                         (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                         s.oledBlinkState);
+  } else if (effectiveLayout == 2) {
+    drawOledSingleSensor("AMBIENT", extEn, s.externalTemp,
+                         (s.activeErrors & ERR_TEMP_EXT) != 0,
+                         (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                         s.oledBlinkState);
   } else {
-    // Both enabled or both disabled: 50-50 split view
     display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
     display.drawFastHLine(0, 10, 63, SH110X_WHITE);
     display.drawFastHLine(65, 10, 63, SH110X_WHITE);
@@ -1009,6 +1038,7 @@ void updateOLED(bool forceRedraw) {
   lastRenderedExt = s.externalTemp;
   lastRenderedIntEn = intEn;
   lastRenderedExtEn = extEn;
+  lastRenderedSensorMode = sensorMode;
   lastRenderedActiveErr = s.activeErrors;
   lastRenderedAckErr = s.acknowledgedErrors;
   lastRenderedOledState = s.oledPhysicalState;
@@ -1243,6 +1273,8 @@ void loadCalibrationSettings() {
 
 void saveDisplaySchedule() {
   displaySchedule.magic = 0xDA;
+  displaySchedule.brightnessMagic = 0xB1;
+  displaySchedule.sensorModeMagic = 0xD2;
   EEPROM.put(DISPLAY_SCHEDULE_ADDR, displaySchedule);
   EEPROM.commit();
   storeLogEntry("Display schedule saved to EEPROM");
@@ -1252,7 +1284,20 @@ void loadDisplaySchedule() {
   DisplaySchedule stored;
   EEPROM.get(DISPLAY_SCHEDULE_ADDR, stored);
   if (stored.magic == 0xDA && stored.onHour >= 0 && stored.onHour <= 23 && stored.onMinute >= 0 && stored.onMinute <= 59 && stored.offHour >= 0 && stored.offHour <= 23 && stored.offMinute >= 0 && stored.offMinute <= 59 && stored.overrideMode <= 2) {
+    bool needsMigration = false;
     displaySchedule = stored;
+    if (stored.sensorModeMagic != 0xD2 || stored.sensorDisplayMode > 3) {
+      displaySchedule.sensorDisplayMode = 0;
+      needsMigration = true;
+    }
+    if (stored.brightnessMagic != 0xB1 || stored.brightness < 10 || stored.brightness > 100) {
+      displaySchedule.brightness = 100;
+      needsMigration = true;
+    }
+    if (needsMigration) {
+      storeLogEntry("Migrated display control settings in EEPROM");
+      saveDisplaySchedule();
+    }
   } else {
     saveDisplaySchedule();
     storeLogEntry("Using default display schedule");
@@ -2184,8 +2229,10 @@ void handleBackup() {
            sensorCalibration.externalEnabled ? "true" : "false");
   server.sendContent(chunk);
 
-  snprintf(chunk, sizeof(chunk), "\"displaySchedule\":{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u},",
-           displaySchedule.onHour, displaySchedule.onMinute, displaySchedule.offHour, displaySchedule.offMinute, displaySchedule.overrideMode);
+  snprintf(chunk, sizeof(chunk),
+           "\"displaySchedule\":{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u,\"sensorDisplayMode\":%u,\"brightness\":%u},",
+           displaySchedule.onHour, displaySchedule.onMinute, displaySchedule.offHour, displaySchedule.offMinute,
+           displaySchedule.overrideMode, displaySchedule.sensorDisplayMode, displaySchedule.brightness);
   server.sendContent(chunk);
 
   snprintf(chunk, sizeof(chunk), "\"emailConfig\":{\"enabled\":%s,\"senderAccount\":\"%s\",\"senderPassword\":\"%s\",\"recipient\":\"%s\"},",
@@ -2341,6 +2388,12 @@ void handleRestore() {
     displaySchedule.offHour = doc["displaySchedule"]["offHour"];
     displaySchedule.offMinute = doc["displaySchedule"]["offMinute"];
     displaySchedule.overrideMode = doc["displaySchedule"]["overrideMode"];
+    int sm = doc["displaySchedule"].containsKey("sensorDisplayMode") ? doc["displaySchedule"]["sensorDisplayMode"].as<int>() : 0;
+    displaySchedule.sensorDisplayMode = (uint8_t)((sm >= 0 && sm <= 3) ? sm : 0);
+    int br = doc["displaySchedule"].containsKey("brightness") ? doc["displaySchedule"]["brightness"].as<int>() : 100;
+    if (br < 10 || br > 100) br = 100;
+    br = ((br + 5) / 10) * 10;
+    displaySchedule.brightness = (uint8_t)constrain(br, 10, 100);
     saveDisplaySchedule();
   }
 
@@ -3097,11 +3150,13 @@ void handleGetDisplaySchedule() {
     xSemaphoreGive(stateMutex);
   }
 
-  char buf[160];
+  char buf[224];
   snprintf(buf, sizeof(buf),
-           "{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u,\"enabled\":%s,\"displayOn\":%s}",
+           "{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,"
+           "\"overrideMode\":%u,\"sensorDisplayMode\":%u,\"brightness\":%u,\"enabled\":%s,\"displayOn\":%s}",
            displaySchedule.onHour, displaySchedule.onMinute, displaySchedule.offHour, displaySchedule.offMinute,
-           displaySchedule.overrideMode, displaySchedule.enabled ? "true" : "false",
+           displaySchedule.overrideMode, displaySchedule.sensorDisplayMode, displaySchedule.brightness,
+           displaySchedule.enabled ? "true" : "false",
            dispOn ? "true" : "false");
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", buf);
@@ -3120,20 +3175,48 @@ void handleSaveDisplaySchedule() {
     return;
   }
 
-  if (doc.containsKey("overrideMode")) {
-    int om = doc["overrideMode"].as<int>();
-    if (om < 0 || om > 2) {
-      server.send(400, "application/json", "{\"error\":\"overrideMode must be 0, 1 or 2\"}");
-      return;
+  bool hasOverride = doc.containsKey("overrideMode");
+  bool hasSensorMode = doc.containsKey("sensorDisplayMode");
+  bool hasBrightness = doc.containsKey("brightness");
+  if (hasOverride || hasSensorMode || hasBrightness) {
+    if (hasOverride) {
+      int om = doc["overrideMode"].as<int>();
+      if (om < 0 || om > 2) {
+        server.send(400, "application/json", "{\"error\":\"overrideMode must be 0, 1 or 2\"}");
+        return;
+      }
+      displaySchedule.overrideMode = (uint8_t)om;
+      if (om == 0) displaySchedule.enabled = true;
+      char obuf[64];
+      snprintf(obuf, sizeof(obuf), "Display power override mode set to %d", om);
+      storeLogEntry(obuf);
     }
-    displaySchedule.overrideMode = (uint8_t)om;
-    if (om == 0) displaySchedule.enabled = true;
+    if (hasSensorMode) {
+      int sm = doc["sensorDisplayMode"].as<int>();
+      if (sm < 0 || sm > 3) {
+        server.send(400, "application/json", "{\"error\":\"sensorDisplayMode must be 0, 1, 2 or 3\"}");
+        return;
+      }
+      displaySchedule.sensorDisplayMode = (uint8_t)sm;
+      char sbuf[64];
+      snprintf(sbuf, sizeof(sbuf), "Display sensor layout mode set to %d", sm);
+      storeLogEntry(sbuf);
+    }
+    if (hasBrightness) {
+      int br = doc["brightness"].as<int>();
+      if (br < 10 || br > 100 || (br % 10) != 0) {
+        server.send(400, "application/json", "{\"error\":\"brightness must be 10..100 in steps of 10\"}");
+        return;
+      }
+      displaySchedule.brightness = (uint8_t)br;
+      char bbuf[64];
+      snprintf(bbuf, sizeof(bbuf), "Display brightness set to %d%%", br);
+      storeLogEntry(bbuf);
+    }
     saveDisplaySchedule();
     applyOledSchedule();
+    requestOledUpdate();
     server.send(200, "application/json", "{\"status\":\"success\"}");
-    char obuf[64];
-    snprintf(obuf, sizeof(obuf), "Display override mode set to %d", om);
-    storeLogEntry(obuf);
     return;
   }
 
@@ -3824,6 +3907,7 @@ void setup() {
     storeLogEntry("OLED init failed");
   } else {
     display.clearDisplay();
+    display.setContrast(oledContrastForPercent(displaySchedule.brightness));
     display.setTextColor(SH110X_WHITE);
     updateOLED(true);
   }

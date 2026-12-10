@@ -20,7 +20,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
   - **Relay 2**: Main Light (supports startup color-cycle sequences)
   - **Relay 3**: Air Pump
   - **Relay 4**: Secondary Light Control (synchronized with Relay 2)
-- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features a dynamic layout (50/50 split when both sensors are enabled, auto-expanding to full-screen larger text when only one sensor is enabled, or `OFF` when both are disabled), customizable display schedules, physical override modes to prevent light pollution, dynamic error state visualization (blinking `E`/`ERR` for active errors, `--` for acknowledged errors), and smart dirty-frame rendering over a mutex-guarded I2C bus.
+- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features customizable display schedules, power override modes (`Follow Schedule`, `Force ON`, `Force OFF`), sensor layout overrides (`Dynamic`, `Force Water`, `Force Ambient`, `Force Both` — with Dynamic auto-expanding to full screen when only one sensor is enabled), adjustable contrast/brightness (`10%–100%` in 10% steps), dynamic error state visualization (blinking `E`/`ERR` for active errors, `--` for acknowledged errors), and smart dirty-frame rendering over a mutex-guarded I2C bus.
 - **Physical Manual Overrides with Absolute Priority**: Hardware switches to immediately bypass automation regardless of software schedules or active Feeding Mode:
   - **Switch 1**: Overrides Wave Maker (Relay 1) & Air Pump (Relay 3)
   - **Switch 2**: Overrides Main Light (Relay 2 & 4)
@@ -107,7 +107,7 @@ The intuitive web dashboard provides complete control over your aquarium (includ
 - **NTP Config**: Configure custom time synchronization (NTP) servers and test connectivity directly from the web interface.
 - **Docker Config**: Configure connection settings for the Raspberry Pi data collector.
 - **Auto Reboot Config**: Configure scheduled automatic system reboots to maintain long-term stability.
-- **Display Control**: Configure OLED screen behavior, including operating hours and manual overrides.
+- **Display Control**: Configure OLED screen operating hours, Display Power Override (`Follow Schedule` / `Force ON` / `Force OFF`), Sensor Display Override (`Dynamic` / `Force Water` / `Force Ambient` / `Force Both`), and Display Brightness (`10%–100%` slider).
 - **System Logs**: Review historical events, errors and system warnings.
 - **Backup & Restore**: Easily backup and restore the full EEPROM configuration (schedules, settings) to a JSON file. The system will automatically reboot after a successful restore to apply configurations seamlessly.
 - **OTA Updates**: Securely perform Over-The-Air (OTA) firmware updates directly from the dashboard without needing physical access to the ESP32. Features an intelligent update-in-progress state, **Scheduled Firmware Updates**, and an **Automatic Rollback Safety Mechanism** that detects boot loop crashes and safely reverts to the previous stable firmware.
