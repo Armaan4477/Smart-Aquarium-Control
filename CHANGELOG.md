@@ -6,7 +6,20 @@ This document outlines the major version rewrites, feature additions and histori
 
 ## v20.x (Jul - Dec 2026)
 
-### v20.9.1 (10 Dec 2026) *(Current)*
+### v20.9.1 — Guided Setup & Static Memory Overhaul (21 Dec 2026) *(Current)*
+- **Static Memory & Heap Exhaustion Fixes (`automation/automation.ino`)**:
+  - Replaced `WebServer` on ports 80 and 82 with ESP-IDF's `esp_http_server` (`esp_http_server.h`), streaming request bodies via `httpd_req_recv()` into fixed buffers (including `/api/restore`, `/api/restore/check`, and multipart `/update` OTA uploads) with zero `String` allocations.
+  - Added a custom `StaticJsonAllocator<N>` for ArduinoJson 7 so all 23 `JsonDocument` instances use stack or shared static pools instead of the heap.
+  - Removed remaining Arduino `String` allocations in `storeLogEntry`, `sendEmailWithLogs`, error clearing, auto-reboot config, and Wi-Fi status formatting.
+  - Converted `sensorTask` (8 KB), `controlTask` (10 KB), and all 6 FreeRTOS mutexes to static allocation (`xTaskCreateStaticPinnedToCore`, `xSemaphoreCreateMutexStatic`).
+- **Backup & Restore Completeness**:
+  - Added `displaySchedule.enabled` to `handleBackup()` and `handleRestore()`, and set `sensorCalibration.magic = 0xC1` during restore so per-sensor enable/disable flags persist across reboot on freshly erased devices.
+- **Guided Initial Setup (`/setup`, `automation/page_setup.h`)**:
+  - Updated `GET /` to redirect to `/setup` when no home Wi-Fi credentials are stored (with `/?dashboard=1` bypass).
+  - Added `/setup` landing page with **Follow Guided Setup**, **Wi-Fi Config**, **Backup & Restore**, and **Go to Dashboard** actions.
+  - Implemented the 5-step guided setup wizard (Wi-Fi, Device Access Management, Schedules, Sensor Settings, Email Settings) with per-step **Next** (saves) / **Skip** (keeps defaults), AP kept active throughout, and a completion modal that shows the connected home Wi-Fi IP and triggers a background reboot on **Go to IP Address** or **Close**.
+
+### v20.9.1 (10 Dec 2026)
 - **OLED Sensor Display Override & Brightness Control**:
   - Added `sensorDisplayMode` (`0 = Dynamic`, `1 = Force Water`, `2 = Force Ambient`, `3 = Force Both`) and `sensorModeMagic` (`0xD2`), plus `brightness` (`10%–100%` in 10% steps) and `brightnessMagic` (`0xB1`) inside `DisplaySchedule` while preserving the 24-byte EEPROM layout and migrating existing display schedules safely.
   - Updated `updateOLED()` and `drawOledSingleSensor()` so users can force single-sensor full-screen layouts (`Force Water` / `Force Ambient`), force the 50/50 split (`Force Both`), keep `Dynamic` auto-layout, and adjust SH1106 OLED contrast (`display.setContrast()`).
