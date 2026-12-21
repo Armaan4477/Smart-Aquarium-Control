@@ -45,6 +45,7 @@
 #include "page_wifi_config.h"
 #include "page_ntp_config.h"
 #include "page_auto_reboot.h"
+#include "page_setup.h"
 #include "favicon.h"
 
 // --- RTC Crash Protection ---
@@ -2165,15 +2166,22 @@ bool checkAuthentication(httpd_req_t* req) {
 
 // --- HTTP Route Handlers ---
 esp_err_t handleRoot(httpd_req_t* req) {
-  if (!(wifiConfig.magic == 0xA1 && strlen(wifiConfig.ssid) > 0)) {
+  char dashFlag[8];
+  bool bypassSetup = httpdGetQueryParam(req, "dashboard", dashFlag, sizeof(dashFlag)) && (strcmp(dashFlag, "1") == 0);
+  if (!bypassSetup && !(wifiConfig.magic == 0xA1 && strlen(wifiConfig.ssid) > 0)) {
     httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", "/wifiConfig");
+    httpd_resp_set_hdr(req, "Location", "/setup");
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_send(req, "", 0);
     return ESP_OK;
   }
   if (!checkAuthentication(req)) return ESP_OK;
   return httpdSend(req, 200, "text/html", mainPage, HTTPD_RESP_USE_STRLEN, true);
+}
+
+esp_err_t handleSetupPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", setupPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
 esp_err_t handleFavicon(httpd_req_t* req) {
@@ -4261,6 +4269,7 @@ void setup() {
   if (httpd_start(&httpServer, &httpConfig) == ESP_OK) {
     static const httpd_uri_t routes[] = {
       { "/", HTTP_GET, handleRoot, NULL },
+      { "/setup", HTTP_GET, handleSetupPage, NULL },
       { "/favicon.png", HTTP_GET, handleFavicon, NULL },
       { "/logs", HTTP_GET, handleLogsPage, NULL },
       { "/logs/data", HTTP_GET, handleGetLogs, NULL },
