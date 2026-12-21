@@ -28,7 +28,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 - **Automated Alerts**: Automated email notifications for system startups, periodic status checks and sensor errors (Email functionality is disabled by default to prevent startup errors until safely configured via the UI), paired with NeoPixel status LED and WebUI pop-ups.
 - **Modular Web Interface**: Web pages are compartmentalized into separate header files (`page_*.h`) for clean code organization and maintainability.
 - **Robust Timekeeping**: Hardware-backed time tracking using a DS1307 external RTC (Real-Time Clock) ensures time persists across power losses, paired with automatic daily NTP synchronization and drift correction.
-- **Zero-Heap Telemetry & Concurrency**: Complete FreeRTOS thread safety (`stateMutex`, `i2cMutex`, `sensorMutex`) separates Core 0 network operations from Core 1 control/WebSocket execution. Dynamic `String` allocations in hot paths are replaced with static stack buffers and `snprintf`. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes.
+- **Zero-Heap HTTP Server, Telemetry & Concurrency**: Runs on ESP-IDF's `esp_http_server` (ports 80 and 82) with streaming `httpd_req_recv()` for `/api/restore` and `/update`, a custom zero-heap `StaticJsonAllocator` for ArduinoJson 7, static FreeRTOS tasks (`xTaskCreateStaticPinnedToCore`) and mutexes (`xSemaphoreCreateMutexStatic`), and fixed stack/static `snprintf` buffers—eliminating `String` and `JsonDocument` heap fragmentation. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes.
 
 ---
 
@@ -72,7 +72,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
    ```
 2. **Open the Project**: Load this `automation` folder in the Arduino IDE or PlatformIO.
 3. **Install Dependencies**: Ensure the following libraries are installed:
-   - `WiFi`, `WebServer`, `DNSServer`, `WebSocketsServer`, `WiFiUDP`
+   - `WiFi`, `esp_http_server` (built into ESP32 Arduino core), `DNSServer`, `WebSocketsServer`, `WiFiUDP`
    - `ArduinoJson`, `EEPROM`, `LittleFS`, `WiFiClientSecure`
    - `ReadyMail` (for SMTP emails)
    - `OneWire`, `DallasTemperature`
@@ -86,8 +86,8 @@ This directory contains the firmware for the ESP32-based hardware controller. It
    - Board: `ESP32 Dev Module` (or your specific ESP32 board).
    - **Partition Scheme**: Select **`Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)`** (`min_spiffs`) to ensure adequate space for dual-partition OTA updates and rollbacks.
    - Flash the code to your ESP32.
-6. **Initial Setup (Wi-Fi Provisioning)**: Connect your device to the ESP32's fallback access point (`ESP32_Aquarium` / `aquarium123`). Navigate to `http://192.168.4.1` in your browser.
-7. **Configure Wi-Fi**: Go to the **WiFi Config** page in the Web UI to scan for networks and save your local Wi-Fi credentials. The ESP32 will reboot and connect to your network.
+6. **Initial Setup (Wi-Fi Provisioning & Guided Wizard)**: Connect your device to the ESP32's fallback access point (`ESP32_Aquarium` / `aquarium123`). Navigate to `http://192.168.4.1` in your browser to open `/setup`, where you can **Follow Guided Setup** (5-step wizard for Wi-Fi, Device Access, Schedules, Sensors, and Email while keeping the AP active), jump to **Wi-Fi Config**, **Backup & Restore**, or **Go to Dashboard** (`/?dashboard=1`).
+7. **Complete Setup**: On finishing the wizard, the prompt displays the connected home Wi-Fi IP and reboots the ESP32 in the background when you click **Go to IP Address** or **Close**.
 8. **Access**: Once connected to your local network, navigate to the ESP32's assigned IP address in your web browser.
 
 ---
@@ -96,6 +96,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 
 ### Web Interface
 The intuitive web dashboard provides complete control over your aquarium (including a built-in Dark Mode toggle). Navigate through dedicated pages to:
+- **Initial Setup (`/setup`)**: Landing page shown when no home Wi-Fi credentials are stored, offering a 5-step Guided Setup wizard, direct links to Wi-Fi Config and Backup & Restore, or a Dashboard bypass (`/?dashboard=1`).
 - **Dashboard**: View live sensor readings and manually toggle equipment. Relay buttons automatically turn **yellow** to clearly indicate when a physical or manual override is active. Also features a **Feeding Mode** button to temporarily pause water circulation for 5 minutes.
 - **Device Settings**: A central hub to manage system configuration, hardware setup, security, and maintenance, including syncing time, scheduled auto-reboots, and factory resets.
 - **Schedules**: Create and manage recurring weekly schedules.
