@@ -1,5 +1,7 @@
 #include <WiFi.h>
-#include <WebServer.h>
+#include <esp_http_server.h>
+#include <lwip/sockets.h>
+#include <mbedtls/base64.h>
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
 #include <WiFiUdp.h>
@@ -25,8 +27,8 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.9.1"
-#define FIRMWARE_DATE "10/12/2026"
+#define FIRMWARE_VERSION "V20.10.0"
+#define FIRMWARE_DATE "21/12/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
@@ -88,6 +90,95 @@ SemaphoreHandle_t configMutex = NULL;    // Guards schedules, temporarySchedules
 TaskHandle_t sensorTaskHandle = NULL;
 TaskHandle_t controlTaskHandle = NULL;
 
+// --- Static FreeRTOS Buffers (Zero Heap) ---
+static StaticSemaphore_t stateMutexBuf;
+static StaticSemaphore_t i2cMutexBuf;
+static StaticSemaphore_t sensorMutexBuf;
+static StaticSemaphore_t logMutexBuf;
+static StaticSemaphore_t littleFsMutexBuf;
+static StaticSemaphore_t configMutexBuf;
+
+static StaticTask_t sensorTaskTCB;
+static StaticTask_t controlTaskTCB;
+static StackType_t sensorTaskStack[8192];
+static StackType_t controlTaskStack[10240];
+
+// --- Fixed-Buffer Allocator for ArduinoJson v7 (Zero Heap) ---
+template <size_t N>
+class StaticJsonAllocator : public ArduinoJson::Allocator {
+ public:
+  StaticJsonAllocator() : offset_(0), lastBlock_(nullptr), lastOffset_(0) {}
+
+  void reset() {
+    offset_ = 0;
+    lastBlock_ = nullptr;
+    lastOffset_ = 0;
+  }
+
+  void* allocate(size_t size) override {
+    if (size == 0) size = 1;
+    size_t alignedOffset = (offset_ + 7) & ~((size_t)7);
+    size_t totalNeeded = 8 + ((size + 7) & ~((size_t)7));
+    if (alignedOffset + totalNeeded > N) return nullptr;
+
+    uint8_t* headerPtr = &buf_[alignedOffset];
+    *reinterpret_cast<size_t*>(headerPtr) = size;
+    void* userPtr = headerPtr + 8;
+
+    lastBlock_ = userPtr;
+    lastOffset_ = alignedOffset;
+    offset_ = alignedOffset + totalNeeded;
+    return userPtr;
+  }
+
+  void deallocate(void* ptr) override {
+    if (ptr != nullptr && ptr == lastBlock_) {
+      offset_ = lastOffset_;
+      lastBlock_ = nullptr;
+    }
+  }
+
+  void* reallocate(void* ptr, size_t new_size) override {
+    if (ptr == nullptr) return allocate(new_size);
+    if (new_size == 0) {
+      deallocate(ptr);
+      return nullptr;
+    }
+    uint8_t* headerPtr = static_cast<uint8_t*>(ptr) - 8;
+    size_t old_size = *reinterpret_cast<size_t*>(headerPtr);
+    if (new_size <= old_size) {
+      *reinterpret_cast<size_t*>(headerPtr) = new_size;
+      if (ptr == lastBlock_) {
+        size_t totalNeeded = 8 + ((new_size + 7) & ~((size_t)7));
+        offset_ = lastOffset_ + totalNeeded;
+      }
+      return ptr;
+    }
+    if (ptr == lastBlock_) {
+      size_t totalNeeded = 8 + ((new_size + 7) & ~((size_t)7));
+      if (lastOffset_ + totalNeeded <= N) {
+        *reinterpret_cast<size_t*>(headerPtr) = new_size;
+        offset_ = lastOffset_ + totalNeeded;
+        return ptr;
+      }
+    }
+    void* newPtr = allocate(new_size);
+    if (newPtr != nullptr) {
+      memcpy(newPtr, ptr, old_size < new_size ? old_size : new_size);
+    }
+    return newPtr;
+  }
+
+ private:
+  alignas(8) uint8_t buf_[N];
+  size_t offset_;
+  void* lastBlock_;
+  size_t lastOffset_;
+};
+
+// Shared 8KB static JSON pool for large sequential operations (boot log load, backup/restore)
+static StaticJsonAllocator<8192> sharedLargeJsonAlloc;
+
 // --- Forward Declarations ---
 void updateOLED(bool forceRedraw = false);
 void setNeoPixelColor(uint8_t r, uint8_t g, uint8_t b);
@@ -96,7 +187,6 @@ void broadcastRelayStates();
 void requestWsBroadcast();
 void requestOledUpdate();
 void storeLogEntry(const char* msg);
-void storeLogEntry(const String& msg);
 bool getRTCTime(struct tm* tm_info);
 void attemptTimeSyncNonBlocking();
 void syncFromRTC();
@@ -109,7 +199,7 @@ void checkTemporarySchedules();
 void checkoverride1();
 void checkoverride2();
 void sendEmailWithLogs(const char* trigger);
-bool checkAuthentication();
+bool checkAuthentication(httpd_req_t* req);
 void recoverI2CBus();
 void flushLogsToFs();
 
@@ -123,11 +213,14 @@ DallasTemperature sensors(&oneWire);
 DallasTemperature externalSensors(&externalOneWire);
 const byte DNS_PORT = 53;
 DNSServer dnsServer;
-WebServer server(80);
-WebServer apiServer(82);
+httpd_handle_t httpServer = NULL;
+httpd_handle_t apiHttpServer = NULL;
 WebSocketsServer webSocket = WebSocketsServer(81);
 WiFiClientSecure ssl_client;
 SMTPClient smtp(ssl_client);
+
+// Shared static buffer for reading large HTTP bodies (e.g. /api/restore) without heap Strings
+static char httpBodyBuf[8192];
 
 // --- Data Structures ---
 struct Schedule {
@@ -491,10 +584,6 @@ void storeLogEntry(const char* msg) {
   }
 }
 
-void storeLogEntry(const String& msg) {
-  storeLogEntry(msg.c_str());
-}
-
 // Load logs from LittleFS once during boot
 void loadLogsFromFs() {
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -513,7 +602,8 @@ void loadLogsFromFs() {
     return;
   }
 
-  JsonDocument doc;
+  sharedLargeJsonAlloc.reset();
+  JsonDocument doc(&sharedLargeJsonAlloc);
   DeserializationError err = deserializeJson(doc, file);
   file.close();
   xSemaphoreGive(littleFsMutex);
@@ -583,16 +673,65 @@ void flushLogsToFs() {
 }
 
 // Stream logs directly into an HTTP response (0 heap allocations)
-void streamLogsJson(WebServer& srv) {
+// --- Zero-Heap esp_http_server Helpers ---
+static void httpdSetStatus(httpd_req_t* req, int code) {
+  switch (code) {
+    case 200: httpd_resp_set_status(req, "200 OK"); break;
+    case 302: httpd_resp_set_status(req, "302 Found"); break;
+    case 400: httpd_resp_set_status(req, "400 Bad Request"); break;
+    case 401: httpd_resp_set_status(req, "401 Unauthorized"); break;
+    case 403: httpd_resp_set_status(req, "403 Forbidden"); break;
+    case 404: httpd_resp_set_status(req, "404 Not Found"); break;
+    case 405: httpd_resp_set_status(req, "405 Method Not Allowed"); break;
+    case 409: httpd_resp_set_status(req, "409 Conflict"); break;
+    case 500: httpd_resp_set_status(req, "500 Internal Server Error"); break;
+    case 503: httpd_resp_set_status(req, "503 Service Unavailable"); break;
+    default: httpd_resp_set_status(req, "200 OK"); break;
+  }
+}
+
+static esp_err_t httpdSend(httpd_req_t* req, int code, const char* type, const char* body,
+                           ssize_t len = HTTPD_RESP_USE_STRLEN, bool closeConn = false) {
+  httpdSetStatus(req, code);
+  httpd_resp_set_type(req, type);
+  if (closeConn) httpd_resp_set_hdr(req, "Connection", "close");
+  return httpd_resp_send(req, body, len);
+}
+
+static bool httpdReadBody(httpd_req_t* req, char* buf, size_t maxLen, size_t* outLen = nullptr) {
+  if (req->content_len == 0 || req->content_len >= maxLen) {
+    return false;
+  }
+  size_t received = 0;
+  while (received < req->content_len) {
+    int ret = httpd_req_recv(req, buf + received, req->content_len - received);
+    if (ret <= 0) {
+      if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
+      return false;
+    }
+    received += (size_t)ret;
+  }
+  buf[received] = '\0';
+  if (outLen) *outLen = received;
+  return true;
+}
+
+static bool httpdGetQueryParam(httpd_req_t* req, const char* key, char* outBuf, size_t outSize) {
+  char query[160];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) return false;
+  return httpd_query_key_value(query, key, outBuf, outSize) == ESP_OK;
+}
+
+void streamLogsJson(httpd_req_t* req) {
   if (xSemaphoreTake(logMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
-    srv.send(503, "application/json", "{\"error\":\"Log buffer busy\"}");
+    httpdSend(req, 503, "application/json", "{\"error\":\"Log buffer busy\"}");
     return;
   }
 
-  srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  srv.sendHeader("Connection", "close");
-  srv.send(200, "application/json", "");
-  srv.sendContent("{\"logs\":[");
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr_chunk(req, "{\"logs\":[");
 
   size_t start = (logCount == MAX_LOG_ENTRIES) ? logHead : 0;
   char chunk[256];
@@ -601,7 +740,7 @@ void streamLogsJson(WebServer& srv) {
     const StaticLogEntry& e = logRingBuffer[idx];
     snprintf(chunk, sizeof(chunk), "%s{\"id\":%u,\"timestamp\":\"%s\",\"message\":\"",
              (i > 0) ? "," : "", e.id, e.timestamp);
-    srv.sendContent(chunk);
+    httpd_resp_sendstr_chunk(req, chunk);
 
     char escBuf[MAX_LOG_MSG_LEN * 2 + 8];
     size_t outIdx = 0;
@@ -624,11 +763,11 @@ void streamLogsJson(WebServer& srv) {
     escBuf[outIdx++] = '"';
     escBuf[outIdx++] = '}';
     escBuf[outIdx] = '\0';
-    srv.sendContent(escBuf);
+    httpd_resp_sendstr_chunk(req, escBuf);
   }
 
-  srv.sendContent("]}");
-  srv.sendContent("");  // Cleanly terminates chunked transfer
+  httpd_resp_sendstr_chunk(req, "]}");
+  httpd_resp_send_chunk(req, NULL, 0);  // Cleanly terminates chunked transfer
   xSemaphoreGive(logMutex);
 }
 
@@ -1877,9 +2016,15 @@ void sendEmailWithLogs(const char* trigger) {
   ssl_client.setHandshakeTimeout(10);
 
   SMTPMessage message;
-  message.headers.add(rfc822_from, "Aquarium Control <" + String(emailConfig.senderAccount) + ">");
-  message.headers.add(rfc822_to, "User <" + String(emailConfig.recipient) + ">");
-  message.headers.add(rfc822_subject, String(emailSubject) + " - " + trigger);
+  char fromHdr[96];
+  char toHdr[96];
+  char subjHdr[128];
+  snprintf(fromHdr, sizeof(fromHdr), "Aquarium Control <%s>", emailConfig.senderAccount);
+  snprintf(toHdr, sizeof(toHdr), "User <%s>", emailConfig.recipient);
+  snprintf(subjHdr, sizeof(subjHdr), "%s - %s", emailSubject, trigger);
+  message.headers.add(rfc822_from, fromHdr);
+  message.headers.add(rfc822_to, toHdr);
+  message.headers.add(rfc822_subject, subjHdr);
 
   char waterTempStr[16];
   char extTempStr[16];
@@ -1955,15 +2100,34 @@ void sendEmailWithLogs(const char* trigger) {
 }
 
 // --- Zero-Heap Authentication Helper ---
-bool checkAuthentication() {
-  IPAddress clientIP = server.client().remoteIP();
+bool checkAuthentication(httpd_req_t* req) {
+  int sockfd = httpd_req_to_sockfd(req);
+  uint8_t ip[4] = { 0, 0, 0, 0 };
+  struct sockaddr_storage addr;
+  socklen_t addrLen = sizeof(addr);
+  if (sockfd >= 0 && lwip_getpeername(sockfd, (struct sockaddr*)&addr, &addrLen) == 0) {
+    if (addr.ss_family == AF_INET) {
+      uint32_t rawIp = ((struct sockaddr_in*)&addr)->sin_addr.s_addr;
+      ip[0] = rawIp & 0xFF;
+      ip[1] = (rawIp >> 8) & 0xFF;
+      ip[2] = (rawIp >> 16) & 0xFF;
+      ip[3] = (rawIp >> 24) & 0xFF;
+    } else if (addr.ss_family == AF_INET6) {
+      struct sockaddr_in6* addr6 = (struct sockaddr_in6*)&addr;
+      ip[0] = addr6->sin6_addr.un.u8_addr[12];
+      ip[1] = addr6->sin6_addr.un.u8_addr[13];
+      ip[2] = addr6->sin6_addr.un.u8_addr[14];
+      ip[3] = addr6->sin6_addr.un.u8_addr[15];
+    }
+  }
+
   // Check fallback AP subnet: 192.168.4.x
-  if (clientIP[0] == 192 && clientIP[1] == 168 && clientIP[2] == 4) {
+  if (ip[0] == 192 && ip[1] == 168 && ip[2] == 4) {
     return true;
   }
 
   char clientIPStr[16];
-  snprintf(clientIPStr, sizeof(clientIPStr), "%u.%u.%u.%u", clientIP[0], clientIP[1], clientIP[2], clientIP[3]);
+  snprintf(clientIPStr, sizeof(clientIPStr), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     for (size_t i = 0; i < allowedIPCount; i++) {
@@ -1975,76 +2139,86 @@ bool checkAuthentication() {
     xSemaphoreGive(configMutex);
   }
 
-  if (!server.authenticate(authConfig.username, authConfig.password)) {
-    server.requestAuthentication();
-    return false;
+  char authHdr[144];
+  if (httpd_req_get_hdr_value_str(req, "Authorization", authHdr, sizeof(authHdr)) == ESP_OK &&
+      strncmp(authHdr, "Basic ", 6) == 0) {
+    unsigned char decoded[96];
+    size_t decodedLen = 0;
+    const char* b64 = authHdr + 6;
+    if (mbedtls_base64_decode(decoded, sizeof(decoded) - 1, &decodedLen,
+                              (const unsigned char*)b64, strlen(b64)) == 0) {
+      decoded[decodedLen] = '\0';
+      char expected[72];
+      snprintf(expected, sizeof(expected), "%s:%s", authConfig.username, authConfig.password);
+      if (strcmp((const char*)decoded, expected) == 0) {
+        return true;
+      }
+    }
   }
-  return true;
+
+  httpd_resp_set_status(req, "401 Unauthorized");
+  httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"Aquarium Control\"");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_send(req, "Unauthorized", HTTPD_RESP_USE_STRLEN);
+  return false;
 }
 
 // --- HTTP Route Handlers ---
-void handleRoot() {
+esp_err_t handleRoot(httpd_req_t* req) {
   if (!(wifiConfig.magic == 0xA1 && strlen(wifiConfig.ssid) > 0)) {
-    server.sendHeader("Location", "/wifiConfig", true);
-    server.send(302, "text/plain", "");
-    return;
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/wifiConfig");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_send(req, "", 0);
+    return ESP_OK;
   }
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", mainPage);
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", mainPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleFavicon() {
-  server.sendHeader("Cache-Control", "max-age=31536000");
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "image/png", (const char*)favicon_png, favicon_png_len);
+esp_err_t handleFavicon(httpd_req_t* req) {
+  httpd_resp_set_hdr(req, "Cache-Control", "max-age=31536000");
+  return httpdSend(req, 200, "image/png", (const char*)favicon_png, favicon_png_len, true);
 }
 
-void handleLogsPage() {
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", logsPage);
+esp_err_t handleLogsPage(httpd_req_t* req) {
+  return httpdSend(req, 200, "text/html", logsPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetLogs() {
-  streamLogsJson(server);
+esp_err_t handleGetLogs(httpd_req_t* req) {
+  streamLogsJson(req);
+  return ESP_OK;
 }
 
-void handleDeviceSettingsPage() {
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", deviceSettingsPage);
+esp_err_t handleDeviceSettingsPage(httpd_req_t* req) {
+  return httpdSend(req, 200, "text/html", deviceSettingsPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleTempCtrlPage() {
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", tempctrl);
+esp_err_t handleTempCtrlPage(httpd_req_t* req) {
+  return httpdSend(req, 200, "text/html", tempctrl, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleTempSchedulesPage() {
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", tempschedules);
+esp_err_t handleTempSchedulesPage(httpd_req_t* req) {
+  return httpdSend(req, 200, "text/html", tempschedules, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleSchedulesPage() {
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", mainSchedules);
+esp_err_t handleSchedulesPage(httpd_req_t* req) {
+  return httpdSend(req, 200, "text/html", mainSchedules, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleRelay1() {
+esp_err_t handleRelay1(httpd_req_t* req) {
   bool ov1 = false, state = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     state = sysState.relay1State;
     xSemaphoreGive(stateMutex);
   } else {
-    server.send(503, "application/json", "{\"error\":\"System busy\"}");
-    return;
+    return httpdSend(req, 503, "application/json", "{\"error\":\"System busy\"}");
   }
 
-  if (server.method() == HTTP_POST) {
+  if (req->method == HTTP_POST) {
     if (ov1) {
-      server.sendHeader("Connection", "close");
-      server.send(403, "application/json", "{\"error\":\"Physical override active\"}");
-      return;
+      return httpdSend(req, 403, "application/json", "{\"error\":\"Physical override active\"}", HTTPD_RESP_USE_STRLEN, true);
     }
     if (state) deactivateRelay(1, true);
     else activateRelay(1, true);
@@ -2052,32 +2226,27 @@ void handleRelay1() {
     state = sysState.relay1State;
     char res[32];
     snprintf(res, sizeof(res), "{\"state\":%s}", state ? "true" : "false");
-    server.sendHeader("Connection", "close");
-    server.send(200, "application/json", res);
+    return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
   } else {
     char res[32];
     snprintf(res, sizeof(res), "{\"state\":%s}", state ? "true" : "false");
-    server.sendHeader("Connection", "close");
-    server.send(200, "application/json", res);
+    return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
   }
 }
 
-void handleRelay2() {
+esp_err_t handleRelay2(httpd_req_t* req) {
   bool ov2 = false, state = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov2 = sysState.overrideRelay2;
     state = sysState.relay2State;
     xSemaphoreGive(stateMutex);
   } else {
-    server.send(503, "application/json", "{\"error\":\"System busy\"}");
-    return;
+    return httpdSend(req, 503, "application/json", "{\"error\":\"System busy\"}");
   }
 
-  if (server.method() == HTTP_POST) {
+  if (req->method == HTTP_POST) {
     if (ov2) {
-      server.sendHeader("Connection", "close");
-      server.send(403, "application/json", "{\"error\":\"Physical override active\"}");
-      return;
+      return httpdSend(req, 403, "application/json", "{\"error\":\"Physical override active\"}", HTTPD_RESP_USE_STRLEN, true);
     }
     if (state) deactivateRelay(2, true);
     else activateRelay(2, true);
@@ -2085,32 +2254,27 @@ void handleRelay2() {
     state = sysState.relay2State;
     char res[32];
     snprintf(res, sizeof(res), "{\"state\":%s}", state ? "true" : "false");
-    server.sendHeader("Connection", "close");
-    server.send(200, "application/json", res);
+    return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
   } else {
     char res[32];
     snprintf(res, sizeof(res), "{\"state\":%s}", state ? "true" : "false");
-    server.sendHeader("Connection", "close");
-    server.send(200, "application/json", res);
+    return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
   }
 }
 
-void handleRelay3() {
+esp_err_t handleRelay3(httpd_req_t* req) {
   bool ov1 = false, state = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     ov1 = sysState.overrideRelay1;
     state = sysState.relay3State;
     xSemaphoreGive(stateMutex);
   } else {
-    server.send(503, "application/json", "{\"error\":\"System busy\"}");
-    return;
+    return httpdSend(req, 503, "application/json", "{\"error\":\"System busy\"}");
   }
 
-  if (server.method() == HTTP_POST) {
+  if (req->method == HTTP_POST) {
     if (ov1) {
-      server.sendHeader("Connection", "close");
-      server.send(403, "application/json", "{\"error\":\"Physical override active\"}");
-      return;
+      return httpdSend(req, 403, "application/json", "{\"error\":\"Physical override active\"}", HTTPD_RESP_USE_STRLEN, true);
     }
     if (state) deactivateRelay(3, true);
     else activateRelay(3, true);
@@ -2118,38 +2282,34 @@ void handleRelay3() {
     state = sysState.relay3State;
     char res[32];
     snprintf(res, sizeof(res), "{\"state\":%s}", state ? "true" : "false");
-    server.sendHeader("Connection", "close");
-    server.send(200, "application/json", res);
+    return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
   } else {
     char res[32];
     snprintf(res, sizeof(res), "{\"state\":%s}", state ? "true" : "false");
-    server.sendHeader("Connection", "close");
-    server.send(200, "application/json", res);
+    return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
   }
 }
 
-void handleFeedingModeToggle() {
-  if (server.method() != HTTP_POST) {
-    server.send(405, "text/plain", "Method Not Allowed");
-    return;
+esp_err_t handleFeedingModeToggle(httpd_req_t* req) {
+  if (req->method != HTTP_POST) {
+    return httpdSend(req, 405, "text/plain", "Method Not Allowed");
   }
-  if (!server.hasArg("plain")) {
-    server.send(400, "application/json", "{\"error\":\"Missing request body\"}");
-    return;
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Missing request body\"}");
   }
 
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, server.arg("plain"));
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  DeserializationError err = deserializeJson(doc, body);
   if (err || !doc.containsKey("action")) {
-    server.send(400, "application/json", "{\"error\":\"Missing or invalid action field\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Missing or invalid action field\"}");
   }
 
   const char* action = doc["action"];
   if (strcmp(action, "stop") == 0) {
     if (!sysState.feedingModeActive) {
-      server.send(200, "application/json", "{\"status\":\"already_stopped\"}");
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"already_stopped\"}");
     }
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       sysState.feedingModeActive = false;
@@ -2158,15 +2318,13 @@ void handleFeedingModeToggle() {
     storeLogEntry("Feeding Mode ended manually");
     syncRelayHardware();
     requestWsBroadcast();
-    server.send(200, "application/json", "{\"status\":\"stopped\"}");
-    return;
+    return httpdSend(req, 200, "application/json", "{\"status\":\"stopped\"}");
   }
 
   if (strcmp(action, "start") == 0) {
     if (sysState.overrideRelay1 || sysState.overrideRelay2) {
-      server.send(409, "application/json", "{\"error\":\"Cannot start Feeding Mode while physical override is active\"}");
       storeLogEntry("Feeding Mode start rejected: physical override is active");
-      return;
+      return httpdSend(req, 409, "application/json", "{\"error\":\"Cannot start Feeding Mode while physical override is active\"}");
     }
 
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -2182,27 +2340,25 @@ void handleFeedingModeToggle() {
 
     syncRelayHardware();
     requestWsBroadcast();
-    server.send(200, "application/json", "{\"status\":\"started\",\"duration\":5}");
-    return;
+    return httpdSend(req, 200, "application/json", "{\"status\":\"started\",\"duration\":5}");
   }
 
-  server.send(400, "application/json", "{\"error\":\"Unknown action. Use start or stop\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Unknown action. Use start or stop\"}");
 }
 
-void handleBackupRestorePage() {
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", page_backup_restore);
+esp_err_t handleBackupRestorePage(httpd_req_t* req) {
+  return httpdSend(req, 200, "text/html", page_backup_restore, HTTPD_RESP_USE_STRLEN, true);
 }
 
 // Zero-heap streaming backup response
-void handleBackup() {
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", "");
+esp_err_t handleBackup(httpd_req_t* req) {
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
 
   char chunk[256];
   snprintf(chunk, sizeof(chunk), "{\"version\":\"%s\",\"schedules\":[", FIRMWARE_VERSION);
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     for (size_t i = 0; i < scheduleCount; i++) {
@@ -2215,11 +2371,11 @@ void handleBackup() {
                s.daysOfWeek[2] ? "true" : "false", s.daysOfWeek[3] ? "true" : "false",
                s.daysOfWeek[4] ? "true" : "false", s.daysOfWeek[5] ? "true" : "false",
                s.daysOfWeek[6] ? "true" : "false");
-      server.sendContent(chunk);
+      httpd_resp_sendstr_chunk(req, chunk);
     }
     xSemaphoreGive(configMutex);
   }
-  server.sendContent("],");
+  httpd_resp_sendstr_chunk(req, "],");
 
   snprintf(chunk, sizeof(chunk),
            "\"sensorCalibration\":{\"internalOffset\":%.2f,\"externalOffset\":%.2f,"
@@ -2227,35 +2383,36 @@ void handleBackup() {
            sensorCalibration.internalOffset, sensorCalibration.externalOffset,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false");
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk),
-           "\"displaySchedule\":{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u,\"sensorDisplayMode\":%u,\"brightness\":%u},",
+           "\"displaySchedule\":{\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"overrideMode\":%u,\"sensorDisplayMode\":%u,\"brightness\":%u,\"enabled\":%s},",
            displaySchedule.onHour, displaySchedule.onMinute, displaySchedule.offHour, displaySchedule.offMinute,
-           displaySchedule.overrideMode, displaySchedule.sensorDisplayMode, displaySchedule.brightness);
-  server.sendContent(chunk);
+           displaySchedule.overrideMode, displaySchedule.sensorDisplayMode, displaySchedule.brightness,
+           displaySchedule.enabled ? "true" : "false");
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"emailConfig\":{\"enabled\":%s,\"senderAccount\":\"%s\",\"senderPassword\":\"%s\",\"recipient\":\"%s\"},",
            emailConfig.enabled ? "true" : "false", emailConfig.senderAccount, emailConfig.senderPassword, emailConfig.recipient);
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"dockerConfig\":{\"enabled\":%s},", dockerConfig.enabled ? "true" : "false");
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"authConfig\":{\"username\":\"%s\",\"password\":\"%s\"},", authConfig.username, authConfig.password);
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   const char* curApSsid = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
   const char* curApPw = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
   snprintf(chunk, sizeof(chunk), "\"wifiConfig\":{\"ssid\":\"%s\",\"password\":\"%s\",\"apSsid\":\"%s\",\"apPassword\":\"%s\"},",
            wifiConfig.ssid, wifiConfig.password, curApSsid, curApPw);
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"themeConfig\":{\"isDarkMode\":%s},", themeConfig.isDarkMode ? "true" : "false");
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"ntpConfig\":{\"server\":\"%s\"},", ntpConfig.server);
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"autoRebootConfig\":{\"enabled\":%s,\"hour\":%d,\"minute\":%d,\"days\":[%s,%s,%s,%s,%s,%s,%s]},",
            autoRebootConfig.enabled ? "true" : "false", autoRebootConfig.hour, autoRebootConfig.minute,
@@ -2263,38 +2420,38 @@ void handleBackup() {
            autoRebootConfig.days[2] ? "true" : "false", autoRebootConfig.days[3] ? "true" : "false",
            autoRebootConfig.days[4] ? "true" : "false", autoRebootConfig.days[5] ? "true" : "false",
            autoRebootConfig.days[6] ? "true" : "false");
-  server.sendContent(chunk);
+  httpd_resp_sendstr_chunk(req, chunk);
 
-  server.sendContent("\"allowedIPs\":[");
+  httpd_resp_sendstr_chunk(req, "\"allowedIPs\":[");
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     for (size_t i = 0; i < allowedIPCount; i++) {
       snprintf(chunk, sizeof(chunk), "%s{\"ip\":\"%s\",\"note\":\"%s\"}",
                (i > 0) ? "," : "", allowedIPs[i].ip, allowedIPs[i].note);
-      server.sendContent(chunk);
+      httpd_resp_sendstr_chunk(req, chunk);
     }
     xSemaphoreGive(configMutex);
   }
-  server.sendContent("]}");
-  server.sendContent("");  // Clean termination
+  httpd_resp_sendstr_chunk(req, "]}");
+  httpd_resp_send_chunk(req, NULL, 0);  // Clean termination
+  return ESP_OK;
 }
 
-void handleRestoreCheck() {
-  if (server.method() != HTTP_POST || !server.hasArg("plain")) {
-    server.send(400, "text/plain", "Bad Request");
-    return;
+esp_err_t handleRestoreCheck(httpd_req_t* req) {
+  if (req->method != HTTP_POST || !httpdReadBody(req, httpBodyBuf, sizeof(httpBodyBuf))) {
+    return httpdSend(req, 400, "text/plain", "Bad Request");
   }
 
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, server.arg("plain"));
+  sharedLargeJsonAlloc.reset();
+  JsonDocument doc(&sharedLargeJsonAlloc);
+  DeserializationError err = deserializeJson(doc, httpBodyBuf);
   if (err) {
-    server.send(400, "application/json", "{\"error\":\"Failed to parse JSON\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Failed to parse JSON\"}");
   }
 
   const char* backupVersion = doc["version"] | "Unknown";
   bool versionMismatch = (strcmp(backupVersion, FIRMWARE_VERSION) != 0);
 
-  JsonDocument responseDoc;
+  JsonDocument responseDoc(&sharedLargeJsonAlloc);
   responseDoc["versionMismatch"] = versionMismatch;
   responseDoc["backupVersion"] = backupVersion;
   responseDoc["currentVersion"] = FIRMWARE_VERSION;
@@ -2326,22 +2483,21 @@ void handleRestoreCheck() {
     }
   }
 
-  String output;
-  serializeJson(responseDoc, output);
-  server.send(200, "application/json", output);
+  char output[1024];
+  serializeJson(responseDoc, output, sizeof(output));
+  return httpdSend(req, 200, "application/json", output);
 }
 
-void handleRestore() {
-  if (server.method() != HTTP_POST || !server.hasArg("plain")) {
-    server.send(400, "text/plain", "Bad Request");
-    return;
+esp_err_t handleRestore(httpd_req_t* req) {
+  if (req->method != HTTP_POST || !httpdReadBody(req, httpBodyBuf, sizeof(httpBodyBuf))) {
+    return httpdSend(req, 400, "text/plain", "Bad Request");
   }
 
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, server.arg("plain"));
+  sharedLargeJsonAlloc.reset();
+  JsonDocument doc(&sharedLargeJsonAlloc);
+  DeserializationError error = deserializeJson(doc, httpBodyBuf);
   if (error) {
-    server.send(400, "application/json", "{\"error\":\"Failed to parse JSON\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Failed to parse JSON\"}");
   }
 
   if (doc.containsKey("schedules")) {
@@ -2370,6 +2526,7 @@ void handleRestore() {
   }
 
   if (doc.containsKey("sensorCalibration")) {
+    sensorCalibration.magic = 0xC1;
     sensorCalibration.internalOffset = doc["sensorCalibration"]["internalOffset"] | 0.0f;
     sensorCalibration.externalOffset = doc["sensorCalibration"]["externalOffset"] | 0.0f;
     sensorCalibration.internalEnabled = doc["sensorCalibration"].containsKey("internalEnabled")
@@ -2394,6 +2551,9 @@ void handleRestore() {
     if (br < 10 || br > 100) br = 100;
     br = ((br + 5) / 10) * 10;
     displaySchedule.brightness = (uint8_t)constrain(br, 10, 100);
+    if (doc["displaySchedule"].containsKey("enabled")) {
+      displaySchedule.enabled = (bool)doc["displaySchedule"]["enabled"];
+    }
     saveDisplaySchedule();
   }
 
@@ -2469,18 +2629,17 @@ void handleRestore() {
   }
 
   storeLogEntry("Configuration completely restored from backup");
-  server.send(200, "application/json", "{\"status\":\"success\"}");
+  httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
   delay(500);
   bootCrashCount = 0;
   ESP.restart();
+  return ESP_OK;
 }
 
-void handleTime() {
+esp_err_t handleTime(httpd_req_t* req) {
   struct tm t;
   if (!getRTCTime(&t)) {
-    server.sendHeader("Connection", "close");
-    server.send(503, "text/plain", "Time not synced");
-    return;
+    return httpdSend(req, 503, "text/plain", "Time not synced", HTTPD_RESP_USE_STRLEN, true);
   }
 
   const char* daysOfWeek[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
@@ -2489,13 +2648,13 @@ void handleTime() {
            t.tm_hour, t.tm_min, t.tm_sec, daysOfWeek[t.tm_wday],
            t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
 
-  server.sendHeader("Connection", "close");
-  server.send(200, "text/plain", res);
+  return httpdSend(req, 200, "text/plain", res, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleSyncTime() {
-  if (server.hasArg("timestamp")) {
-    long timestamp = server.arg("timestamp").toInt();
+esp_err_t handleSyncTime(httpd_req_t* req) {
+  char tsStr[24];
+  if (httpdGetQueryParam(req, "timestamp", tsStr, sizeof(tsStr))) {
+    long timestamp = atol(tsStr);
     if (timestamp > 0) {
       struct timeval tv;
       tv.tv_sec = (time_t)(timestamp - gmtOffset_sec);
@@ -2518,14 +2677,13 @@ void handleSyncTime() {
       }
 
       storeLogEntry("Time manually synced — internal RTC and DS1307 updated");
-      server.send(200, "application/json", "{\"status\":\"success\"}");
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid or missing timestamp\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid or missing timestamp\"}");
 }
 
-void handleSyncNTP() {
+esp_err_t handleSyncNTP(httpd_req_t* req) {
   attemptTimeSyncNonBlocking();
   uint16_t errors = 0;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -2533,18 +2691,18 @@ void handleSyncNTP() {
     xSemaphoreGive(stateMutex);
   }
   if (!(errors & ERR_NTP)) {
-    server.send(200, "application/json", "{\"status\":\"success\"}");
+    return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
   } else {
-    server.send(500, "application/json", "{\"error\":\"Failed to sync with NTP server\"}");
+    return httpdSend(req, 500, "application/json", "{\"error\":\"Failed to sync with NTP server\"}");
   }
 }
 
 // Zero-heap streaming schedules response
-void handleGetSchedules() {
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", "");
-  server.sendContent("[");
+esp_err_t handleGetSchedules(httpd_req_t* req) {
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr_chunk(req, "[");
 
   char buf[200];
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -2558,29 +2716,30 @@ void handleGetSchedules() {
                s.daysOfWeek[2] ? "true" : "false", s.daysOfWeek[3] ? "true" : "false",
                s.daysOfWeek[4] ? "true" : "false", s.daysOfWeek[5] ? "true" : "false",
                s.daysOfWeek[6] ? "true" : "false");
-      server.sendContent(buf);
+      httpd_resp_sendstr_chunk(req, buf);
     }
     xSemaphoreGive(configMutex);
   }
 
-  server.sendContent("]");
-  server.sendContent("");  // Clean termination
+  httpd_resp_sendstr_chunk(req, "]");
+  httpd_resp_send_chunk(req, NULL, 0);  // Clean termination
+  return ESP_OK;
 }
 
-void handleAddSchedule() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleAddSchedule(httpd_req_t* req) {
+  char body[512];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error) {
       if (!doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
-        server.send(400, "application/json", "{\"error\":\"Missing relay, onTime, or offTime\"}");
         storeLogEntry("Add Schedule failed: Missing fields.");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Missing relay, onTime, or offTime\"}");
       }
 
       if (scheduleCount >= MAX_SCHEDULES) {
-        server.send(400, "application/json", "{\"error\":\"Maximum schedule limit reached\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Maximum schedule limit reached\"}");
       }
 
       Schedule newSchedule;
@@ -2590,9 +2749,8 @@ void handleAddSchedule() {
       const char* offTime = doc["offTime"];
 
       if (strlen(onTime) < 5 || strlen(offTime) < 5) {
-        server.send(400, "application/json", "{\"error\":\"Invalid time format\"}");
         storeLogEntry("Add Schedule failed: Invalid time format.");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid time format\"}");
       }
 
       newSchedule.onHour = (onTime[0] - '0') * 10 + (onTime[1] - '0');
@@ -2641,36 +2799,34 @@ void handleAddSchedule() {
       }
 
       if (conflict) {
-        server.send(409, "application/json", "{\"error\":\"Schedule conflict detected\"}");
         char cBuf[64];
         snprintf(cBuf, sizeof(cBuf), "Schedule conflict detected for relay %d", newSchedule.relayNumber);
         storeLogEntry(cBuf);
-        return;
+        return httpdSend(req, 409, "application/json", "{\"error\":\"Schedule conflict detected\"}");
       }
 
       saveSchedulesToEEPROM();
-      server.send(200, "application/json", "{\"status\":\"success\"}");
       requestWsBroadcast();
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleEditSchedule() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleEditSchedule(httpd_req_t* req) {
+  char body[512];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error) {
       if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime")) {
-        server.send(400, "application/json", "{\"error\":\"Missing fields\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Missing fields\"}");
       }
 
       int id = doc["id"].as<int>();
       if (id < 0 || id >= (int)scheduleCount) {
-        server.send(400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
       }
 
       Schedule updatedSchedule;
@@ -2680,8 +2836,7 @@ void handleEditSchedule() {
       const char* offTime = doc["offTime"];
 
       if (strlen(onTime) < 5 || strlen(offTime) < 5) {
-        server.send(400, "application/json", "{\"error\":\"Invalid time format\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid time format\"}");
       }
 
       updatedSchedule.onHour = (onTime[0] - '0') * 10 + (onTime[1] - '0');
@@ -2731,22 +2886,21 @@ void handleEditSchedule() {
       }
 
       if (conflict) {
-        server.send(409, "application/json", "{\"error\":\"Schedule conflict detected\"}");
-        return;
+        return httpdSend(req, 409, "application/json", "{\"error\":\"Schedule conflict detected\"}");
       }
 
       saveSchedulesToEEPROM();
-      server.send(200, "application/json", "{\"status\":\"success\"}");
       requestWsBroadcast();
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleDeleteSchedule() {
-  if (server.hasArg("id")) {
-    int id = server.arg("id").toInt();
+esp_err_t handleDeleteSchedule(httpd_req_t* req) {
+  char idStr[16];
+  if (httpdGetQueryParam(req, "id", idStr, sizeof(idStr))) {
+    int id = atoi(idStr);
     if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       if (id >= 0 && id < (int)scheduleCount) {
         for (size_t i = id; i + 1 < scheduleCount; i++) {
@@ -2756,20 +2910,21 @@ void handleDeleteSchedule() {
         xSemaphoreGive(configMutex);
         saveSchedulesToEEPROM();
         storeLogEntry("Schedule deleted successfully");
-        server.send(200, "application/json", "{\"status\":\"success\"}");
         requestWsBroadcast();
-        return;
+        return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
       }
       xSemaphoreGive(configMutex);
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
 }
 
-void handleUpdateSchedule() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleUpdateSchedule(httpd_req_t* req) {
+  char body[256];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error) {
       int id = doc["id"];
       bool enabled = doc["enabled"];
@@ -2781,25 +2936,23 @@ void handleUpdateSchedule() {
           char buf[64];
           snprintf(buf, sizeof(buf), "Schedule ID %d %s", id, enabled ? "activated." : "deactivated.");
           storeLogEntry(buf);
-          server.send(200, "application/json", "{\"status\":\"success\"}");
           requestWsBroadcast();
-          return;
+          return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
         }
         xSemaphoreGive(configMutex);
       }
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleRelayStatus() {
+esp_err_t handleRelayStatus(httpd_req_t* req) {
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     s = sysState;
     xSemaphoreGive(stateMutex);
   } else {
-    server.send(503, "application/json", "{\"error\":\"System busy\"}");
-    return;
+    return httpdSend(req, 503, "application/json", "{\"error\":\"System busy\"}");
   }
 
   long timeRemaining = 0;
@@ -2827,17 +2980,18 @@ void handleRelayStatus() {
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false");
 
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", json);
+  return httpdSend(req, 200, "application/json", json, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleClearError() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleClearError(httpd_req_t* req) {
+  char body[256];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<512> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error && doc.containsKey("error_id")) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (doc["error_id"].is<String>() && doc["error_id"].as<String>() == "all") {
+        if (doc["error_id"].is<const char*>() && strcmp(doc["error_id"].as<const char*>(), "all") == 0) {
           sysState.acknowledgedErrors |= sysState.activeErrors;
           sysState.activeErrors = 0;
         } else {
@@ -2848,20 +3002,21 @@ void handleClearError() {
         xSemaphoreGive(stateMutex);
       }
       requestOledUpdate();
-      server.send(200, "application/json", "{\"status\":\"success\"}");
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleApiClearError() {
-  if (apiServer.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, apiServer.arg("plain"));
+esp_err_t handleApiClearError(httpd_req_t* req) {
+  char body[256];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<512> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error && doc.containsKey("error_id")) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (doc["error_id"].is<String>() && doc["error_id"].as<String>() == "all") {
+        if (doc["error_id"].is<const char*>() && strcmp(doc["error_id"].as<const char*>(), "all") == 0) {
           sysState.acknowledgedErrors |= sysState.activeErrors;
           sysState.activeErrors = 0;
         } else {
@@ -2872,14 +3027,13 @@ void handleApiClearError() {
         xSemaphoreGive(stateMutex);
       }
       requestOledUpdate();
-      apiServer.send(200, "application/json", "{\"status\":\"success\"}");
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
     }
   }
-  apiServer.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleGetErrorStatus() {
+esp_err_t handleGetErrorStatus(httpd_req_t* req) {
   uint16_t active = 0, ack = 0;
   bool synced = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -2894,11 +3048,10 @@ void handleGetErrorStatus() {
            "{\"activeErrors\":%u,\"acknowledgedErrors\":%u,\"time_synced\":%s}",
            active, ack, synced ? "true" : "false");
 
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleOneClickLight() {
+esp_err_t handleOneClickLight(httpd_req_t* req) {
   bool on = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     on = sysState.relay2State || sysState.overrideRelay2;
@@ -2909,20 +3062,20 @@ void handleOneClickLight() {
     digitalWrite(relay2, HIGH);
     delay(100);
     digitalWrite(relay2, LOW);
-    server.send(200, "application/json", "{\"status\":\"success\"}");
     storeLogEntry("Light Colour changed via button.");
+    return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
   } else {
-    server.send(403, "application/json", "{\"error\":\"Light is off\"}");
     storeLogEntry("Colour Change failed: Light is off.");
+    return httpdSend(req, 403, "application/json", "{\"error\":\"Light is off\"}");
   }
 }
 
 // Zero-heap streaming temporary schedules response
-void handleGetTemporarySchedules() {
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", "");
-  server.sendContent("[");
+esp_err_t handleGetTemporarySchedules(httpd_req_t* req) {
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr_chunk(req, "[");
 
   char buf[180];
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -2934,23 +3087,25 @@ void handleGetTemporarySchedules() {
                (i > 0) ? "," : "", s.id, s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
                s.hasOnTime ? "true" : "false", s.hasOffTime ? "true" : "false",
                s.enabled ? "true" : "false");
-      server.sendContent(buf);
+      httpd_resp_sendstr_chunk(req, buf);
     }
     xSemaphoreGive(configMutex);
   }
 
-  server.sendContent("]");
-  server.sendContent("");  // Clean termination
+  httpd_resp_sendstr_chunk(req, "]");
+  httpd_resp_send_chunk(req, NULL, 0);  // Clean termination
+  return ESP_OK;
 }
 
-void handleAddTemporarySchedule() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleAddTemporarySchedule(httpd_req_t* req) {
+  char body[512];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error) {
       if (!doc.containsKey("relay") || doc["relay"].isNull()) {
-        server.send(400, "application/json", "{\"error\":\"Missing relay\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Missing relay\"}");
       }
 
       int relayNumber = doc["relay"].as<int>();
@@ -2961,8 +3116,7 @@ void handleAddTemporarySchedule() {
         }
         if (existingCount >= 2 || tempScheduleCount >= MAX_TEMP_SCHEDULES) {
           xSemaphoreGive(configMutex);
-          server.send(400, "application/json", "{\"error\":\"Maximum 2 temporary schedules allowed per relay\"}");
-          return;
+          return httpdSend(req, 400, "application/json", "{\"error\":\"Maximum 2 temporary schedules allowed per relay\"}");
         }
 
         TemporarySchedule newSchedule;
@@ -2992,8 +3146,7 @@ void handleAddTemporarySchedule() {
 
         if (!newSchedule.hasOnTime && !newSchedule.hasOffTime) {
           xSemaphoreGive(configMutex);
-          server.send(400, "application/json", "{\"error\":\"Must provide at least start time or end time\"}");
-          return;
+          return httpdSend(req, 400, "application/json", "{\"error\":\"Must provide at least start time or end time\"}");
         }
 
         temporarySchedules[tempScheduleCount++] = newSchedule;
@@ -3001,21 +3154,22 @@ void handleAddTemporarySchedule() {
 
         char ret[64];
         snprintf(ret, sizeof(ret), "{\"status\":\"success\",\"id\":%d}", newSchedule.id);
-        server.send(200, "application/json", ret);
+        httpdSend(req, 200, "application/json", ret);
 
         char logMsg[96];
         snprintf(logMsg, sizeof(logMsg), "Temporary schedule added for relay %d", newSchedule.relayNumber);
         storeLogEntry(logMsg);
-        return;
+        return ESP_OK;
       }
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleDeleteTemporarySchedule() {
-  if (server.hasArg("id")) {
-    int id = server.arg("id").toInt();
+esp_err_t handleDeleteTemporarySchedule(httpd_req_t* req) {
+  char idStr[16];
+  if (httpdGetQueryParam(req, "id", idStr, sizeof(idStr))) {
+    int id = atoi(idStr);
     if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       for (size_t i = 0; i < tempScheduleCount; i++) {
         if (temporarySchedules[i].id == id) {
@@ -3025,31 +3179,31 @@ void handleDeleteTemporarySchedule() {
           tempScheduleCount--;
           xSemaphoreGive(configMutex);
           storeLogEntry("Temporary schedule deleted successfully");
-          server.send(200, "application/json", "{\"status\":\"success\"}");
-          return;
+          return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
         }
       }
       xSemaphoreGive(configMutex);
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid schedule ID\"}");
 }
 
-void handleGetCalibrationSettings() {
+esp_err_t handleGetCalibrationSettings(httpd_req_t* req) {
   char buf[160];
   snprintf(buf, sizeof(buf),
            "{\"internalOffset\":%.2f,\"externalOffset\":%.2f,\"internalEnabled\":%s,\"externalEnabled\":%s}",
            sensorCalibration.internalOffset, sensorCalibration.externalOffset,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false");
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleSaveCalibrationSettings() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleSaveCalibrationSettings(httpd_req_t* req) {
+  char body[512];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error) {
       float intOff = doc["internalOffset"];
       float extOff = doc["externalOffset"];
@@ -3103,22 +3257,21 @@ void handleSaveCalibrationSettings() {
         requestWsBroadcast();
         requestOledUpdate();
 
-        server.send(200, "application/json", "{\"status\":\"success\"}");
+        httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
         char lBuf[96];
         snprintf(lBuf, sizeof(lBuf), "Sensor control updated: Int=%.2f (%s), Ext=%.2f (%s)",
                  intOff, intEn ? "ON" : "OFF", extOff, extEn ? "ON" : "OFF");
         storeLogEntry(lBuf);
-        return;
+        return ESP_OK;
       } else {
-        server.send(400, "application/json", "{\"error\":\"Calibration offsets must be between -10°C and +10°C\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"Calibration offsets must be between -10°C and +10°C\"}");
       }
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleGetRawTemperatureData() {
+esp_err_t handleGetRawTemperatureData(httpd_req_t* req) {
   float intRaw = 0.0f, extRaw = 0.0f;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     intRaw = sysState.internalRaw;
@@ -3132,18 +3285,16 @@ void handleGetRawTemperatureData() {
            intRaw, extRaw,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false");
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleDisplayCtrlPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", displayCtrlPage);
+esp_err_t handleDisplayCtrlPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", displayCtrlPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetDisplaySchedule() {
-  if (!checkAuthentication()) return;
+esp_err_t handleGetDisplaySchedule(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   bool dispOn = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     dispOn = sysState.oledPhysicalState;
@@ -3158,21 +3309,20 @@ void handleGetDisplaySchedule() {
            displaySchedule.overrideMode, displaySchedule.sensorDisplayMode, displaySchedule.brightness,
            displaySchedule.enabled ? "true" : "false",
            dispOn ? "true" : "false");
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleSaveDisplaySchedule() {
-  if (!checkAuthentication()) return;
-  if (!server.hasArg("plain")) {
-    server.send(400, "application/json", "{\"error\":\"No body\"}");
-    return;
+esp_err_t handleSaveDisplaySchedule(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[512];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"No body\"}");
   }
 
-  JsonDocument doc;
-  if (deserializeJson(doc, server.arg("plain"))) {
-    server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-    return;
+  StaticJsonAllocator<1024> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  if (deserializeJson(doc, body)) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
   }
 
   bool hasOverride = doc.containsKey("overrideMode");
@@ -3182,8 +3332,7 @@ void handleSaveDisplaySchedule() {
     if (hasOverride) {
       int om = doc["overrideMode"].as<int>();
       if (om < 0 || om > 2) {
-        server.send(400, "application/json", "{\"error\":\"overrideMode must be 0, 1 or 2\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"overrideMode must be 0, 1 or 2\"}");
       }
       displaySchedule.overrideMode = (uint8_t)om;
       if (om == 0) displaySchedule.enabled = true;
@@ -3194,8 +3343,7 @@ void handleSaveDisplaySchedule() {
     if (hasSensorMode) {
       int sm = doc["sensorDisplayMode"].as<int>();
       if (sm < 0 || sm > 3) {
-        server.send(400, "application/json", "{\"error\":\"sensorDisplayMode must be 0, 1, 2 or 3\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"sensorDisplayMode must be 0, 1, 2 or 3\"}");
       }
       displaySchedule.sensorDisplayMode = (uint8_t)sm;
       char sbuf[64];
@@ -3205,8 +3353,7 @@ void handleSaveDisplaySchedule() {
     if (hasBrightness) {
       int br = doc["brightness"].as<int>();
       if (br < 10 || br > 100 || (br % 10) != 0) {
-        server.send(400, "application/json", "{\"error\":\"brightness must be 10..100 in steps of 10\"}");
-        return;
+        return httpdSend(req, 400, "application/json", "{\"error\":\"brightness must be 10..100 in steps of 10\"}");
       }
       displaySchedule.brightness = (uint8_t)br;
       char bbuf[64];
@@ -3216,8 +3363,7 @@ void handleSaveDisplaySchedule() {
     saveDisplaySchedule();
     applyOledSchedule();
     requestOledUpdate();
-    server.send(200, "application/json", "{\"status\":\"success\"}");
-    return;
+    return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
   }
 
   int onH = doc["onHour"] | displaySchedule.onHour;
@@ -3227,8 +3373,7 @@ void handleSaveDisplaySchedule() {
   bool en = doc.containsKey("enabled") ? doc["enabled"].as<bool>() : displaySchedule.enabled;
 
   if (onH < 0 || onH > 23 || onM < 0 || onM > 59 || offH < 0 || offH > 23 || offM < 0 || offM > 59) {
-    server.send(400, "application/json", "{\"error\":\"Time values out of range\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Time values out of range\"}");
   }
 
   displaySchedule.onHour = onH;
@@ -3238,37 +3383,37 @@ void handleSaveDisplaySchedule() {
   displaySchedule.enabled = en;
   saveDisplaySchedule();
   applyOledSchedule();
-  server.send(200, "application/json", "{\"status\":\"success\"}");
   storeLogEntry("Display schedule updated");
+  return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
 }
 
-void handleEmailConfigPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", emailConfigPage);
+esp_err_t handleEmailConfigPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", emailConfigPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetEmailConfig() {
-  JsonDocument doc;
+esp_err_t handleGetEmailConfig(httpd_req_t* req) {
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
   doc["enabled"] = emailConfig.enabled;
   doc["senderAccount"] = emailConfig.senderAccount;
   doc["senderPassword"] = emailConfig.senderPassword;
   doc["recipient"] = emailConfig.recipient;
-  String response;
-  serializeJson(doc, response);
-  server.send(200, "application/json", response);
+  char response[384];
+  serializeJson(doc, response, sizeof(response));
+  return httpdSend(req, 200, "application/json", response);
 }
 
-void handleSaveEmailConfig() {
-  if (!server.hasArg("plain")) {
-    server.send(400, "application/json", "{\"error\":\"Body not received\"}");
-    return;
+esp_err_t handleSaveEmailConfig(httpd_req_t* req) {
+  char body[512];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Body not received\"}");
   }
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, server.arg("plain"));
+  StaticJsonAllocator<1024> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  DeserializationError error = deserializeJson(doc, body);
   if (error) {
-    server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
   }
 
   emailConfig.enabled = doc["enabled"] | true;
@@ -3276,74 +3421,73 @@ void handleSaveEmailConfig() {
   strlcpy(emailConfig.senderPassword, doc["senderPassword"] | "", sizeof(emailConfig.senderPassword));
   strlcpy(emailConfig.recipient, doc["recipient"] | "", sizeof(emailConfig.recipient));
   saveEmailConfig();
-  server.send(200, "application/json", "{\"success\":true}");
+  return httpdSend(req, 200, "application/json", "{\"success\":true}");
 }
 
-void handleDockerConfigPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", dockerConfigPage);
+esp_err_t handleDockerConfigPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", dockerConfigPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetDockerConfig() {
+esp_err_t handleGetDockerConfig(httpd_req_t* req) {
   char buf[64];
   snprintf(buf, sizeof(buf), "{\"enabled\":%s}", dockerConfig.enabled ? "true" : "false");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf);
 }
 
-void handleSaveDockerConfig() {
-  if (!server.hasArg("plain")) {
-    server.send(400, "application/json", "{\"error\":\"Body not received\"}");
-    return;
+esp_err_t handleSaveDockerConfig(httpd_req_t* req) {
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Body not received\"}");
   }
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, server.arg("plain"));
+  StaticJsonAllocator<1024> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  DeserializationError error = deserializeJson(doc, body);
   if (error) {
-    server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
   }
   dockerConfig.enabled = doc["enabled"] | true;
   saveDockerConfig();
-  server.send(200, "application/json", "{\"success\":true}");
+  return httpdSend(req, 200, "application/json", "{\"success\":true}");
 }
 
-void handleThemeJS() {
+esp_err_t handleThemeJS(httpd_req_t* req) {
   char buf[96];
   snprintf(buf, sizeof(buf), "document.documentElement.setAttribute('data-theme', '%s');",
            themeConfig.isDarkMode ? "dark" : "light");
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/javascript", buf);
+  return httpdSend(req, 200, "application/javascript", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetThemeConfig() {
+esp_err_t handleGetThemeConfig(httpd_req_t* req) {
   char buf[64];
   snprintf(buf, sizeof(buf), "{\"isDarkMode\":%s}", themeConfig.isDarkMode ? "true" : "false");
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleSaveThemeConfig() {
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleSaveThemeConfig(httpd_req_t* req) {
+  char body[256];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error && doc.containsKey("isDarkMode")) {
       themeConfig.isDarkMode = doc["isDarkMode"];
       saveThemeConfig();
-      server.send(200, "application/json", "{\"status\":\"success\"}");
-      return;
+      return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleAutoRebootConfigPage() {
-  if (!checkAuthentication()) return;
-  server.send_P(200, "text/html", autoRebootPage);
+esp_err_t handleAutoRebootConfigPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", autoRebootPage);
 }
 
-void handleGetAutoRebootConfig() {
-  if (!checkAuthentication()) return;
-  JsonDocument doc;
+esp_err_t handleGetAutoRebootConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
   doc["enabled"] = autoRebootConfig.enabled;
   doc["hour"] = autoRebootConfig.hour;
   doc["minute"] = autoRebootConfig.minute;
@@ -3351,50 +3495,57 @@ void handleGetAutoRebootConfig() {
   for (int i = 0; i < 7; i++) {
     daysArray.add(autoRebootConfig.days[i]);
   }
-  String response;
-  serializeJson(doc, response);
-  server.send(200, "application/json", response);
+  char response[192];
+  serializeJson(doc, response, sizeof(response));
+  return httpdSend(req, 200, "application/json", response);
 }
 
-void handleSaveAutoRebootConfig() {
-  if (!checkAuthentication()) return;
-  if (server.hasArg("enabled")) {
-    autoRebootConfig.enabled = (server.arg("enabled") == "1");
+esp_err_t handleSaveAutoRebootConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
   }
-  if (server.hasArg("hour")) {
-    autoRebootConfig.hour = server.arg("hour").toInt();
+  char val[16];
+  if (httpd_query_key_value(body, "enabled", val, sizeof(val)) == ESP_OK) {
+    autoRebootConfig.enabled = (strcmp(val, "1") == 0);
   }
-  if (server.hasArg("minute")) {
-    autoRebootConfig.minute = server.arg("minute").toInt();
+  if (httpd_query_key_value(body, "hour", val, sizeof(val)) == ESP_OK) {
+    autoRebootConfig.hour = atoi(val);
+  }
+  if (httpd_query_key_value(body, "minute", val, sizeof(val)) == ESP_OK) {
+    autoRebootConfig.minute = atoi(val);
   }
   for (int i = 0; i < 7; i++) {
-    String argName = "day" + String(i);
-    if (server.hasArg(argName)) {
-      autoRebootConfig.days[i] = (server.arg(argName) == "1");
+    char argName[8];
+    snprintf(argName, sizeof(argName), "day%d", i);
+    if (httpd_query_key_value(body, argName, val, sizeof(val)) == ESP_OK) {
+      autoRebootConfig.days[i] = (strcmp(val, "1") == 0);
     }
   }
   saveAutoRebootConfig();
-  server.send(200, "application/json", "{\"status\":\"success\"}");
+  return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
 }
 
-void handleAuthConfigPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", authConfigPage);
+esp_err_t handleAuthConfigPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", authConfigPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetAuthConfig() {
-  if (!checkAuthentication()) return;
+esp_err_t handleGetAuthConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   char buf[128];
   snprintf(buf, sizeof(buf), "{\"username\":\"%s\",\"password\":\"%s\"}", authConfig.username, authConfig.password);
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf);
 }
 
-void handleSaveAuthConfig() {
-  if (!checkAuthentication()) return;
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleSaveAuthConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[256];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error && doc.containsKey("username") && doc.containsKey("password")) {
       const char* un = doc["username"];
       const char* pw = doc["password"];
@@ -3402,42 +3553,44 @@ void handleSaveAuthConfig() {
         strlcpy(authConfig.username, un, sizeof(authConfig.username));
         strlcpy(authConfig.password, pw, sizeof(authConfig.password));
         saveAuthConfig();
-        server.send(200, "application/json", "{\"success\":true}");
         storeLogEntry("Authentication credentials updated");
-        return;
+        return httpdSend(req, 200, "application/json", "{\"success\":true}");
       }
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
 // Zero-heap streaming IP allowlist response
-void handleGetIpAllowlist() {
-  if (!checkAuthentication()) return;
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", "");
-  server.sendContent("[");
+esp_err_t handleGetIpAllowlist(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr_chunk(req, "[");
 
   char buf[96];
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     for (size_t i = 0; i < allowedIPCount; i++) {
       snprintf(buf, sizeof(buf), "%s{\"ip\":\"%s\",\"note\":\"%s\"}",
                (i > 0) ? "," : "", allowedIPs[i].ip, allowedIPs[i].note);
-      server.sendContent(buf);
+      httpd_resp_sendstr_chunk(req, buf);
     }
     xSemaphoreGive(configMutex);
   }
 
-  server.sendContent("]");
-  server.sendContent("");  // Clean termination
+  httpd_resp_sendstr_chunk(req, "]");
+  httpd_resp_send_chunk(req, NULL, 0);  // Clean termination
+  return ESP_OK;
 }
 
-void handleSaveIpAllowlist() {
-  if (!checkAuthentication()) return;
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleSaveIpAllowlist(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[1024];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error && doc.is<JsonArray>()) {
       if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         allowedIPCount = 0;
@@ -3451,57 +3604,58 @@ void handleSaveIpAllowlist() {
         }
         xSemaphoreGive(configMutex);
         saveIpAllowlistToEEPROM();
-        server.send(200, "application/json", "{\"success\":true}");
         storeLogEntry("IP Allowlist updated");
-        return;
+        return httpdSend(req, 200, "application/json", "{\"success\":true}");
       }
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleWifiConfigPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", wifiConfigPage);
+esp_err_t handleWifiConfigPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", wifiConfigPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
 // Clean Wi-Fi Scan (Streams results & deletes scan memory to prevent leak)
-void handleWifiScan() {
-  if (!checkAuthentication()) return;
+esp_err_t handleWifiScan(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   int n = WiFi.scanNetworks(false, false);
 
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", "");
-  server.sendContent("[");
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr_chunk(req, "[");
 
   char buf[96];
   for (int i = 0; i < n; ++i) {
     snprintf(buf, sizeof(buf), "%s{\"ssid\":\"%s\",\"rssi\":%d}",
              (i > 0) ? "," : "", WiFi.SSID(i).c_str(), WiFi.RSSI(i));
-    server.sendContent(buf);
+    httpd_resp_sendstr_chunk(req, buf);
   }
 
-  server.sendContent("]");
-  server.sendContent("");  // Clean termination
-  WiFi.scanDelete();       // Free internal scan list from heap
+  httpd_resp_sendstr_chunk(req, "]");
+  httpd_resp_send_chunk(req, NULL, 0);  // Clean termination
+  WiFi.scanDelete();                    // Free internal scan list from heap
+  return ESP_OK;
 }
 
-void handleGetWifiConfig() {
-  if (!checkAuthentication()) return;
+esp_err_t handleGetWifiConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   char buf[160];
   snprintf(buf, sizeof(buf), "{\"ssid\":\"%s\",\"apSsid\":\"%s\"}",
            wifiConfig.ssid,
            strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid);
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf);
 }
 
-void handleSaveWifiConfig() {
-  if (!checkAuthentication()) return;
-  if (server.hasArg("plain")) {
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, server.arg("plain"));
+esp_err_t handleSaveWifiConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[512];
+  if (httpdReadBody(req, body, sizeof(body))) {
+    StaticJsonAllocator<1024> jsonAlloc;
+    JsonDocument doc(&jsonAlloc);
+    DeserializationError error = deserializeJson(doc, body);
     if (!error) {
       bool wifiChanged = false;
       bool apChanged = false;
@@ -3540,51 +3694,50 @@ void handleSaveWifiConfig() {
         WiFi.softAP(curApSsid, curApPw);
       }
 
-      server.send(200, "application/json", "{\"success\":true}");
-      return;
+      return httpdSend(req, 200, "application/json", "{\"success\":true}");
     }
   }
-  server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+  return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
 }
 
-void handleGetWifiStatus() {
-  if (!checkAuthentication()) return;
+esp_err_t handleGetWifiStatus(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   char buf[96];
   if (WiFi.status() == WL_CONNECTED) {
-    snprintf(buf, sizeof(buf), "{\"status\":\"connected\",\"ip\":\"%s\"}", WiFi.localIP().toString().c_str());
+    IPAddress ip = WiFi.localIP();
+    snprintf(buf, sizeof(buf), "{\"status\":\"connected\",\"ip\":\"%u.%u.%u.%u\"}", ip[0], ip[1], ip[2], ip[3]);
   } else if (WiFi.status() == WL_NO_SSID_AVAIL || WiFi.status() == WL_CONNECT_FAILED) {
     snprintf(buf, sizeof(buf), "{\"status\":\"failed\"}");
   } else {
     snprintf(buf, sizeof(buf), "{\"status\":\"connecting\"}");
   }
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf);
 }
 
-void handleNtpSettingsPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", ntpConfigPage);
+esp_err_t handleNtpSettingsPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", ntpConfigPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleGetNtpConfig() {
-  if (!checkAuthentication()) return;
+esp_err_t handleGetNtpConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   char buf[128];
   snprintf(buf, sizeof(buf), "{\"server\":\"%s\"}", ntpConfig.server);
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf);
 }
 
-void handleSetNtpConfig() {
-  if (!checkAuthentication()) return;
-  if (!server.hasArg("plain")) {
-    server.send(400, "application/json", "{\"error\":\"Body not received\"}");
-    return;
+esp_err_t handleSetNtpConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Body not received\"}");
   }
 
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, server.arg("plain"));
+  StaticJsonAllocator<1024> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  DeserializationError error = deserializeJson(doc, body);
   if (error || !doc.containsKey("server")) {
-    server.send(400, "application/json", "{\"error\":\"Missing server parameter\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Missing server parameter\"}");
   }
 
   strlcpy(ntpConfig.server, doc["server"], sizeof(ntpConfig.server));
@@ -3592,7 +3745,7 @@ void handleSetNtpConfig() {
 
   configTime(gmtOffset_sec, daylightOffset_sec, ntpConfig.server);
   attemptTimeSyncNonBlocking();
-  server.send(200, "application/json", "{\"success\":true}");
+  return httpdSend(req, 200, "application/json", "{\"success\":true}");
 }
 
 bool testNtpServerPing(const char* ntpServerName) {
@@ -3631,35 +3784,34 @@ bool testNtpServerPing(const char* ntpServerName) {
   return false;
 }
 
-void handleTestNtp() {
-  if (!checkAuthentication()) return;
-  if (!server.hasArg("plain")) {
-    server.send(400, "application/json", "{\"error\":\"Body not received\"}");
-    return;
+esp_err_t handleTestNtp(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Body not received\"}");
   }
 
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, server.arg("plain"));
+  StaticJsonAllocator<1024> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  DeserializationError error = deserializeJson(doc, body);
   if (error || !doc.containsKey("server")) {
-    server.send(400, "application/json", "{\"error\":\"Missing server parameter\"}");
-    return;
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Missing server parameter\"}");
   }
 
   if (testNtpServerPing(doc["server"])) {
-    server.send(200, "application/json", "{\"success\":true}");
+    return httpdSend(req, 200, "application/json", "{\"success\":true}");
   } else {
-    server.send(200, "application/json", "{\"success\":false,\"error\":\"Failed to reach NTP server\"}");
+    return httpdSend(req, 200, "application/json", "{\"success\":false,\"error\":\"Failed to reach NTP server\"}");
   }
 }
 
-void handleOtaPage() {
-  if (!checkAuthentication()) return;
-  server.sendHeader("Connection", "close");
-  server.send_P(200, "text/html", otaPage);
+esp_err_t handleOtaPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", otaPage, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleOtaStatus() {
-  if (!checkAuthentication()) return;
+esp_err_t handleOtaStatus(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   bool pending = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     pending = sysState.pendingScheduledUpdate;
@@ -3667,12 +3819,11 @@ void handleOtaStatus() {
   }
   char buf[64];
   snprintf(buf, sizeof(buf), "{\"pendingUpdate\":%s}", pending ? "true" : "false");
-  server.sendHeader("Connection", "close");
-  server.send(200, "application/json", buf);
+  return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleRollback() {
-  if (!checkAuthentication()) return;
+esp_err_t handleRollback(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   if (Update.canRollBack()) {
     if (Update.rollBack()) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -3680,58 +3831,212 @@ void handleRollback() {
         xSemaphoreGive(stateMutex);
       }
       storeLogEntry("Firmware Rollback Successful");
-      server.send(200, "text/plain", "OK");
+      httpdSend(req, 200, "text/plain", "OK");
       delay(500);
       bootCrashCount = 0;
       ESP.restart();
     } else {
       storeLogEntry("Firmware Rollback Failed");
-      server.send(500, "text/plain", "Rollback failed");
+      httpdSend(req, 500, "text/plain", "Rollback failed");
     }
   } else {
-    server.send(400, "text/plain", "No previous firmware available to rollback");
+    httpdSend(req, 400, "text/plain", "No previous firmware available to rollback");
   }
+  return ESP_OK;
 }
 
-void handleReboot() {
-  if (!checkAuthentication()) return;
+esp_err_t handleReboot(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   storeLogEntry("System reboot initiated by user");
-  server.send(200, "application/json", "{\"status\":\"success\"}");
+  httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
   flushLogsToFs();
   delay(500);
   bootCrashCount = 0;
   ESP.restart();
+  return ESP_OK;
 }
 
-void handleFactoryReset() {
-  if (!checkAuthentication()) return;
+esp_err_t handleFactoryReset(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
   storeLogEntry("System factory reset initiated by user");
   for (int i = 0; i < EEPROM_SIZE; i++) {
     EEPROM.write(i, 0);
   }
   EEPROM.commit();
-  server.send(200, "application/json", "{\"status\":\"success\"}");
+  httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
   delay(500);
   bootCrashCount = 0;
   ESP.restart();
+  return ESP_OK;
+}
+
+// Streaming zero-heap multipart OTA upload handler
+esp_err_t handleOtaUpload(httpd_req_t* req) {
+  char contentType[128] = "";
+  httpd_req_get_hdr_value_str(req, "Content-Type", contentType, sizeof(contentType));
+  const char* bPos = strstr(contentType, "boundary=");
+  char closingBoundary[84] = "";
+  size_t closeLen = 0;
+  if (bPos) {
+    bPos += 9;
+    char boundary[72];
+    size_t bIdx = 0;
+    while (*bPos && *bPos != ';' && *bPos != ' ' && bIdx < sizeof(boundary) - 1) {
+      if (*bPos != '"') boundary[bIdx++] = *bPos;
+      bPos++;
+    }
+    boundary[bIdx] = '\0';
+    snprintf(closingBoundary, sizeof(closingBoundary), "\r\n--%s", boundary);
+    closeLen = strlen(closingBoundary);
+  }
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    sysState.otaInProgress = true;
+    xSemaphoreGive(stateMutex);
+  }
+
+  char buf[1024 + 96];
+  size_t tailLen = 0;
+  size_t totalRead = 0;
+  size_t firmwareBytes = 0;
+  bool inBody = (closeLen == 0);  // If raw binary (not multipart), stream immediately
+  bool updateStarted = false;
+
+  if (inBody) {
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      char errBuf[64];
+      snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
+      storeLogEntry(errBuf);
+    } else {
+      updateStarted = true;
+      storeLogEntry("OTA Update Started");
+    }
+  }
+
+  while (totalRead < req->content_len) {
+    size_t toRead = req->content_len - totalRead;
+    if (toRead > 1024) toRead = 1024;
+    int ret = httpd_req_recv(req, buf + tailLen, toRead);
+    if (ret <= 0) {
+      if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
+      break;
+    }
+    totalRead += (size_t)ret;
+    size_t avail = tailLen + (size_t)ret;
+
+    if (!inBody) {
+      // Search for end of multipart part headers (\r\n\r\n)
+      size_t hdrEnd = 0;
+      bool foundHdrEnd = false;
+      for (size_t i = 0; i + 3 < avail; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+          hdrEnd = i + 4;
+          foundHdrEnd = true;
+          break;
+        }
+      }
+      if (!foundHdrEnd) {
+        if (avail > 3) {
+          memmove(buf, buf + avail - 3, 3);
+          tailLen = 3;
+        } else {
+          tailLen = avail;
+        }
+        continue;
+      }
+
+      inBody = true;
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+        char errBuf[64];
+        snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
+        storeLogEntry(errBuf);
+      } else {
+        updateStarted = true;
+        storeLogEntry("OTA Update Started");
+      }
+
+      size_t rem = avail - hdrEnd;
+      memmove(buf, buf + hdrEnd, rem);
+      avail = rem;
+    }
+
+    if (totalRead < req->content_len) {
+      size_t writeLen = (avail > closeLen) ? (avail - closeLen) : 0;
+      if (writeLen > 0 && updateStarted) {
+        Update.write((uint8_t*)buf, writeLen);
+        firmwareBytes += writeLen;
+      }
+      tailLen = avail - writeLen;
+      if (tailLen > 0 && writeLen > 0) {
+        memmove(buf, buf + writeLen, tailLen);
+      }
+    } else {
+      size_t writeLen = avail;
+      if (closeLen > 0 && avail >= closeLen) {
+        for (size_t i = 0; i <= avail - closeLen; i++) {
+          if (memcmp(buf + i, closingBoundary, closeLen) == 0) {
+            writeLen = i;
+            break;
+          }
+        }
+      }
+      if (writeLen > 0 && updateStarted) {
+        Update.write((uint8_t*)buf, writeLen);
+        firmwareBytes += writeLen;
+      }
+      tailLen = 0;
+    }
+    resetWatchdog();
+    yield();
+  }
+
+  if (updateStarted) {
+    if (Update.end(true)) {
+      char succBuf[64];
+      snprintf(succBuf, sizeof(succBuf), "OTA Update Success: %u bytes", (unsigned int)firmwareBytes);
+      storeLogEntry(succBuf);
+    } else {
+      char errBuf[64];
+      snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
+      storeLogEntry(errBuf);
+    }
+  }
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    sysState.otaInProgress = false;
+    xSemaphoreGive(stateMutex);
+  }
+
+  httpdSend(req, 200, "text/plain", (Update.hasError() || !updateStarted) ? "FAIL" : "OK", HTTPD_RESP_USE_STRLEN, true);
+  if (updateStarted && !Update.hasError()) {
+    char schedVal[12];
+    if (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) {
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        sysState.pendingScheduledUpdate = true;
+        xSemaphoreGive(stateMutex);
+      }
+      storeLogEntry("Firmware update scheduled for midnight");
+    } else {
+      flushLogsToFs();
+      delay(100);
+      bootCrashCount = 0;
+      ESP.restart();
+    }
+  }
+  return ESP_OK;
 }
 
 // --- Collector API Handlers (Port 82) ---
-void handleApiPing() {
+esp_err_t handleApiPing(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
-    apiServer.sendHeader("Connection", "close");
-    apiServer.send(403, "application/json", "{\"error\":\"Docker integration disabled\"}");
-    return;
+    return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
-  apiServer.sendHeader("Connection", "close");
-  apiServer.send(200, "application/json", "{\"status\":\"ok\"}");
+  return httpdSend(req, 200, "application/json", "{\"status\":\"ok\"}", HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleApiStatus() {
+esp_err_t handleApiStatus(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
-    apiServer.sendHeader("Connection", "close");
-    apiServer.send(403, "application/json", "{\"error\":\"Docker integration disabled\"}");
-    return;
+    return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
 
   SystemState s;
@@ -3739,8 +4044,7 @@ void handleApiStatus() {
     s = sysState;
     xSemaphoreGive(stateMutex);
   } else {
-    apiServer.send(503, "application/json", "{\"error\":\"System busy\"}");
-    return;
+    return httpdSend(req, 503, "application/json", "{\"error\":\"System busy\"}");
   }
 
   char tsBuf[32] = "null";
@@ -3771,17 +4075,15 @@ void handleApiStatus() {
            s.validTimeSync ? "true" : "false",
            tsBuf);
 
-  apiServer.sendHeader("Connection", "close");
-  apiServer.send(200, "application/json", json);
+  return httpdSend(req, 200, "application/json", json, HTTPD_RESP_USE_STRLEN, true);
 }
 
-void handleApiLogs() {
+esp_err_t handleApiLogs(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
-    apiServer.sendHeader("Connection", "close");
-    apiServer.send(403, "application/json", "{\"error\":\"Docker integration disabled\"}");
-    return;
+    return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
-  streamLogsJson(apiServer);
+  streamLogsJson(req);
+  return ESP_OK;
 }
 
 // --- Setup ---
@@ -3834,12 +4136,12 @@ void setup() {
   errorLED.show();
 
   // Create Mutexes
-  stateMutex = xSemaphoreCreateMutex();
-  i2cMutex = xSemaphoreCreateMutex();
-  sensorMutex = xSemaphoreCreateMutex();
-  logMutex = xSemaphoreCreateMutex();
-  littleFsMutex = xSemaphoreCreateMutex();
-  configMutex = xSemaphoreCreateMutex();
+  stateMutex = xSemaphoreCreateMutexStatic(&stateMutexBuf);
+  i2cMutex = xSemaphoreCreateMutexStatic(&i2cMutexBuf);
+  sensorMutex = xSemaphoreCreateMutexStatic(&sensorMutexBuf);
+  logMutex = xSemaphoreCreateMutexStatic(&logMutexBuf);
+  littleFsMutex = xSemaphoreCreateMutexStatic(&littleFsMutexBuf);
+  configMutex = xSemaphoreCreateMutexStatic(&configMutexBuf);
 
   // EEPROM & Settings
   EEPROM.begin(EEPROM_SIZE);
@@ -3871,7 +4173,9 @@ void setup() {
   WiFi.softAP(currentApSsid, currentApPassword);
   sysState.isApActive = true;
   dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
-  storeLogEntry(String("AP started: ") + currentApSsid);
+  char apLog[64];
+  snprintf(apLog, sizeof(apLog), "AP started: %s", currentApSsid);
+  storeLogEntry(apLog);
 
   if (wifiConfig.magic == 0xA1 && strlen(wifiConfig.ssid) > 0) {
     WiFi.begin(wifiConfig.ssid, wifiConfig.password);
@@ -3944,143 +4248,117 @@ void setup() {
     }
   }
 
-  // Register WebServer routes
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/favicon.png", HTTP_GET, handleFavicon);
-  server.on("/logs", HTTP_GET, handleLogsPage);
-  server.on("/logs/data", HTTP_GET, handleGetLogs);
-  server.on("/devicesettings", HTTP_GET, handleDeviceSettingsPage);
-  server.on("/tempcontrol", HTTP_GET, handleTempCtrlPage);
-  server.on("/tempschedules", HTTP_GET, handleTempSchedulesPage);
-  server.on("/mainSchedules", HTTP_GET, handleSchedulesPage);
-  server.on("/relay/1", HTTP_ANY, handleRelay1);
-  server.on("/relay/2", HTTP_ANY, handleRelay2);
-  server.on("/relay/3", HTTP_ANY, handleRelay3);
-  server.on("/api/feeding_mode", HTTP_POST, handleFeedingModeToggle);
-  server.on("/backuprestore", HTTP_GET, handleBackupRestorePage);
-  server.on("/api/backup", HTTP_GET, handleBackup);
-  server.on("/api/restore/check", HTTP_POST, handleRestoreCheck);
-  server.on("/api/restore", HTTP_POST, handleRestore);
-  server.on("/time", HTTP_GET, handleTime);
-  server.on("/api/sync_time", HTTP_POST, handleSyncTime);
-  server.on("/api/sync_ntp", HTTP_POST, handleSyncNTP);
-  server.on("/schedules", HTTP_GET, handleGetSchedules);
-  server.on("/schedule/add", HTTP_POST, handleAddSchedule);
-  server.on("/schedule/edit", HTTP_POST, handleEditSchedule);
-  server.on("/schedule/delete", HTTP_DELETE, handleDeleteSchedule);
-  server.on("/schedule/update", HTTP_POST, handleUpdateSchedule);
-  server.on("/relay/status", HTTP_GET, handleRelayStatus);
-  server.on("/error/clear", HTTP_POST, handleClearError);
-  server.on("/error/status", HTTP_GET, handleGetErrorStatus);
-  server.on("/relay/oneclick", HTTP_POST, handleOneClickLight);
-  server.on("/temp-schedules", HTTP_GET, handleGetTemporarySchedules);
-  server.on("/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule);
-  server.on("/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule);
-  server.on("/calibration/settings", HTTP_GET, handleGetCalibrationSettings);
-  server.on("/calibration/save", HTTP_POST, handleSaveCalibrationSettings);
-  server.on("/temperature/raw", HTTP_GET, handleGetRawTemperatureData);
-  server.on("/displayctrl", HTTP_GET, handleDisplayCtrlPage);
-  server.on("/display/schedule", HTTP_GET, handleGetDisplaySchedule);
-  server.on("/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule);
-  server.on("/emailConfig", HTTP_GET, handleEmailConfigPage);
-  server.on("/api/emailConfig", HTTP_GET, handleGetEmailConfig);
-  server.on("/api/emailConfig", HTTP_POST, handleSaveEmailConfig);
-  server.on("/auto_reboot", HTTP_GET, handleAutoRebootConfigPage);
-  server.on("/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig);
-  server.on("/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig);
-  server.on("/dockerConfig", HTTP_GET, handleDockerConfigPage);
-  server.on("/api/dockerConfig", HTTP_GET, handleGetDockerConfig);
-  server.on("/api/dockerConfig", HTTP_POST, handleSaveDockerConfig);
-  server.on("/theme.js", HTTP_GET, handleThemeJS);
-  server.on("/api/themeConfig", HTTP_GET, handleGetThemeConfig);
-  server.on("/api/themeConfig", HTTP_POST, handleSaveThemeConfig);
-  server.on("/authconfig", HTTP_GET, handleAuthConfigPage);
-  server.on("/api/authConfig", HTTP_GET, handleGetAuthConfig);
-  server.on("/api/authConfig", HTTP_POST, handleSaveAuthConfig);
-  server.on("/api/ipAllowlist", HTTP_GET, handleGetIpAllowlist);
-  server.on("/api/ipAllowlist", HTTP_POST, handleSaveIpAllowlist);
-  server.on("/wifiConfig", HTTP_GET, handleWifiConfigPage);
-  server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
-  server.on("/api/wifi/config", HTTP_GET, handleGetWifiConfig);
-  server.on("/api/wifi/config", HTTP_POST, handleSaveWifiConfig);
-  server.on("/api/wifi/status", HTTP_GET, handleGetWifiStatus);
-  server.on("/ntp_settings", HTTP_GET, handleNtpSettingsPage);
-  server.on("/api/ntpConfig", HTTP_GET, handleGetNtpConfig);
-  server.on("/api/ntpConfig", HTTP_POST, handleSetNtpConfig);
-  server.on("/api/testNtp", HTTP_POST, handleTestNtp);
-  server.on("/ota", HTTP_GET, handleOtaPage);
-  server.on("/api/ota_status", HTTP_GET, handleOtaStatus);
-  server.on("/api/rollback", HTTP_POST, handleRollback);
-  server.on("/api/reboot", HTTP_POST, handleReboot);
-  server.on("/api/reset", HTTP_POST, handleFactoryReset);
+  // Start ESP-IDF esp_http_server (Port 80) — zero-heap request body handling
+  httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
+  httpConfig.server_port = 80;
+  httpConfig.ctrl_port = 32768;
+  httpConfig.max_uri_handlers = 76;
+  httpConfig.max_open_sockets = 7;
+  httpConfig.lru_purge_enable = true;
+  httpConfig.stack_size = 8192;
+  httpConfig.core_id = 1;
 
-  server.onNotFound([]() {
-    server.send(404, "text/plain", "Not Found");
-  });
-
-  // OTA firmware upload with safe-mode isolation
-  server.on(
-    "/update", HTTP_POST, []() {
-      server.sendHeader("Connection", "close");
-      server.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK");
-      if (!Update.hasError()) {
-        if (server.hasArg("schedule") && server.arg("schedule") == "true") {
-          if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            sysState.pendingScheduledUpdate = true;
-            xSemaphoreGive(stateMutex);
-          }
-          storeLogEntry("Firmware update scheduled for midnight");
-        } else {
-          flushLogsToFs();
-          delay(100);
-          bootCrashCount = 0;
-          ESP.restart();
-        }
-      }
-    },
-    []() {
-      HTTPUpload& upload = server.upload();
-      if (upload.status == UPLOAD_FILE_START) {
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-          sysState.otaInProgress = true;
-          xSemaphoreGive(stateMutex);
-        }
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-          char errBuf[64];
-          snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
-          storeLogEntry(errBuf);
-        } else {
-          storeLogEntry("OTA Update Started");
-        }
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
-        Update.write(upload.buf, upload.currentSize);
-        resetWatchdog();
-        yield();
-      } else if (upload.status == UPLOAD_FILE_END) {
-        if (Update.end(true)) {
-          char succBuf[64];
-          snprintf(succBuf, sizeof(succBuf), "OTA Update Success: %u bytes", (unsigned int)upload.totalSize);
-          storeLogEntry(succBuf);
-        } else {
-          char errBuf[64];
-          snprintf(errBuf, sizeof(errBuf), "OTA Update Error: %d", Update.getError());
-          storeLogEntry(errBuf);
-        }
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-          sysState.otaInProgress = false;
-          xSemaphoreGive(stateMutex);
-        }
-      }
-    });
-
-  server.begin();
+  if (httpd_start(&httpServer, &httpConfig) == ESP_OK) {
+    static const httpd_uri_t routes[] = {
+      { "/", HTTP_GET, handleRoot, NULL },
+      { "/favicon.png", HTTP_GET, handleFavicon, NULL },
+      { "/logs", HTTP_GET, handleLogsPage, NULL },
+      { "/logs/data", HTTP_GET, handleGetLogs, NULL },
+      { "/devicesettings", HTTP_GET, handleDeviceSettingsPage, NULL },
+      { "/tempcontrol", HTTP_GET, handleTempCtrlPage, NULL },
+      { "/tempschedules", HTTP_GET, handleTempSchedulesPage, NULL },
+      { "/mainSchedules", HTTP_GET, handleSchedulesPage, NULL },
+      { "/relay/1", HTTP_GET, handleRelay1, NULL },
+      { "/relay/1", HTTP_POST, handleRelay1, NULL },
+      { "/relay/2", HTTP_GET, handleRelay2, NULL },
+      { "/relay/2", HTTP_POST, handleRelay2, NULL },
+      { "/relay/3", HTTP_GET, handleRelay3, NULL },
+      { "/relay/3", HTTP_POST, handleRelay3, NULL },
+      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
+      { "/backuprestore", HTTP_GET, handleBackupRestorePage, NULL },
+      { "/api/backup", HTTP_GET, handleBackup, NULL },
+      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
+      { "/api/restore", HTTP_POST, handleRestore, NULL },
+      { "/time", HTTP_GET, handleTime, NULL },
+      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
+      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
+      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
+      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
+      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
+      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
+      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
+      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
+      { "/error/clear", HTTP_POST, handleClearError, NULL },
+      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
+      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
+      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
+      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
+      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
+      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
+      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
+      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
+      { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
+      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
+      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
+      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
+      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
+      { "/auto_reboot", HTTP_GET, handleAutoRebootConfigPage, NULL },
+      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
+      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
+      { "/dockerConfig", HTTP_GET, handleDockerConfigPage, NULL },
+      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
+      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
+      { "/theme.js", HTTP_GET, handleThemeJS, NULL },
+      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
+      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
+      { "/authconfig", HTTP_GET, handleAuthConfigPage, NULL },
+      { "/api/authConfig", HTTP_GET, handleGetAuthConfig, NULL },
+      { "/api/authConfig", HTTP_POST, handleSaveAuthConfig, NULL },
+      { "/api/ipAllowlist", HTTP_GET, handleGetIpAllowlist, NULL },
+      { "/api/ipAllowlist", HTTP_POST, handleSaveIpAllowlist, NULL },
+      { "/wifiConfig", HTTP_GET, handleWifiConfigPage, NULL },
+      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
+      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
+      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
+      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
+      { "/ntp_settings", HTTP_GET, handleNtpSettingsPage, NULL },
+      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
+      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
+      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
+      { "/ota", HTTP_GET, handleOtaPage, NULL },
+      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/rollback", HTTP_POST, handleRollback, NULL },
+      { "/api/reboot", HTTP_POST, handleReboot, NULL },
+      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
+      { "/update", HTTP_POST, handleOtaUpload, NULL }
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+      httpd_register_uri_handler(httpServer, &routes[i]);
+    }
+  }
 
   // Collector API server (Port 82)
-  apiServer.on("/api/status", HTTP_GET, handleApiStatus);
-  apiServer.on("/api/logs", HTTP_GET, handleApiLogs);
-  apiServer.on("/api/ping", HTTP_GET, handleApiPing);
-  apiServer.on("/api/errors/clear", HTTP_POST, handleApiClearError);
-  apiServer.begin();
+  httpd_config_t apiConfig = HTTPD_DEFAULT_CONFIG();
+  apiConfig.server_port = 82;
+  apiConfig.ctrl_port = 32769;
+  apiConfig.max_uri_handlers = 8;
+  apiConfig.max_open_sockets = 4;
+  apiConfig.lru_purge_enable = true;
+  apiConfig.stack_size = 6144;
+  apiConfig.core_id = 1;
+
+  if (httpd_start(&apiHttpServer, &apiConfig) == ESP_OK) {
+    static const httpd_uri_t apiRoutes[] = {
+      { "/api/status", HTTP_GET, handleApiStatus, NULL },
+      { "/api/logs", HTTP_GET, handleApiLogs, NULL },
+      { "/api/ping", HTTP_GET, handleApiPing, NULL },
+      { "/api/errors/clear", HTTP_POST, handleApiClearError, NULL }
+    };
+    for (size_t i = 0; i < sizeof(apiRoutes) / sizeof(apiRoutes[0]); i++) {
+      httpd_register_uri_handler(apiHttpServer, &apiRoutes[i]);
+    }
+  }
 
   // WebSockets server
   webSocket.begin();
@@ -4088,23 +4366,25 @@ void setup() {
 
   // Pin FreeRTOS tasks to cores cleanly:
   // Core 0: Sensor polling, AP DNS, RTC sync, Email worker
-  xTaskCreatePinnedToCore(
+  sensorTaskHandle = xTaskCreateStaticPinnedToCore(
     sensorAndBackgroundLoop,
     "sensorTask",
     8192,
     NULL,
     1,
-    &sensorTaskHandle,
+    sensorTaskStack,
+    &sensorTaskTCB,
     0);
 
   // Core 1: User WebServer, Collector ApiServer, WebSockets, Schedules, Switches, OLED
-  xTaskCreatePinnedToCore(
+  controlTaskHandle = xTaskCreateStaticPinnedToCore(
     mainControlLoop,
     "controlTask",
     10240,
     NULL,
     1,
-    &controlTaskHandle,
+    controlTaskStack,
+    &controlTaskTCB,
     1);
 }
 
@@ -4275,8 +4555,6 @@ void mainControlLoop(void* parameter) {
   unsigned long lastOledScheduleCheck = 0;
 
   for (;;) {
-    server.handleClient();
-    apiServer.handleClient();
     webSocket.loop();
     resetWatchdog();
 
