@@ -6,7 +6,7 @@ This document outlines the major version rewrites, feature additions and histori
 
 ## v20.x (Jul - Dec 2026)
 
-### v20.9.1 — Guided Setup & Static Memory Overhaul (21 Dec 2026) *(Current)*
+### v20.10.0 (21 Dec 2026) *(Current)*
 - **Static Memory & Heap Exhaustion Fixes (`automation/automation.ino`)**:
   - Replaced `WebServer` on ports 80 and 82 with ESP-IDF's `esp_http_server` (`esp_http_server.h`), streaming request bodies via `httpd_req_recv()` into fixed buffers (including `/api/restore`, `/api/restore/check`, and multipart `/update` OTA uploads) with zero `String` allocations.
   - Added a custom `StaticJsonAllocator<N>` for ArduinoJson 7 so all 23 `JsonDocument` instances use stack or shared static pools instead of the heap.
