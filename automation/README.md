@@ -28,7 +28,8 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 - **Automated Alerts**: Automated email notifications for system startups, periodic status checks and sensor errors (Email functionality is disabled by default to prevent startup errors until safely configured via the UI), paired with NeoPixel status LED and WebUI pop-ups.
 - **Modular Web Interface**: Web pages are compartmentalized into separate header files (`page_*.h`) for clean code organization and maintainability.
 - **Robust Timekeeping**: Hardware-backed time tracking using a DS1307 external RTC (Real-Time Clock) ensures time persists across power losses, paired with automatic daily NTP synchronization and drift correction.
-- **Zero-Heap HTTP Server, Telemetry & Concurrency**: Runs on ESP-IDF's `esp_http_server` (ports 80 and 82) with streaming `httpd_req_recv()` for `/api/restore` and `/update`, a custom zero-heap `StaticJsonAllocator` for ArduinoJson 7, static FreeRTOS tasks (`xTaskCreateStaticPinnedToCore`) and mutexes (`xSemaphoreCreateMutexStatic`), and fixed stack/static `snprintf` buffers—eliminating `String` and `JsonDocument` heap fragmentation. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes.
+- **Zero-Heap HTTP Server, Telemetry & Concurrency**: Runs on ESP-IDF's `esp_http_server` (ports 80 and 82) with streaming `httpd_req_recv()` for `/api/restore` and `/update`, a custom zero-heap `StaticJsonAllocator` with `#define ARDUINOJSON_POOL_CAPACITY 16` for ArduinoJson 7, static FreeRTOS tasks (`xTaskCreateStaticPinnedToCore`) and mutexes (`xSemaphoreCreateMutexStatic`), and fixed stack/static `snprintf` buffers—eliminating `String` and `JsonDocument` heap fragmentation. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes.
+- **Dynamic Port 80 Lifecycle**: Port 82 (`apiHttpServer`, `max_uri_handlers = 64`) hosts the full JSON/control/OTA API for the Docker collector. On boot (when Wi-Fi is connected and Docker integration is enabled), the ESP32 waits up to 90s (3× 30s pings) for Docker before starting Port 80, and stops Port 80 + WebSockets whenever Docker is connected to free heap/stack memory—automatically restarting Port 80 if 3 pings are missed or when triggered via `POST /api/webui/override`.
 
 ---
 
@@ -106,7 +107,7 @@ The intuitive web dashboard provides complete control over your aquarium (includ
 - **Auth Config**: Update Web UI login credentials (default is `Admin` / `Admin`, saved persistently to EEPROM).
 - **Email Config**: Manage SMTP email credentials directly from the web interface (saved persistently to EEPROM).
 - **NTP Config**: Configure custom time synchronization (NTP) servers and test connectivity directly from the web interface.
-- **Docker Config**: Configure connection settings for the Raspberry Pi data collector.
+- **Docker Config**: Enable/disable the ESP32's port 82 collector API (with a warning when disabling from the Docker WebUI, as Port 80 will automatically start for direct ESP32 recovery).
 - **Auto Reboot Config**: Configure scheduled automatic system reboots to maintain long-term stability.
 - **Display Control**: Configure OLED screen operating hours, Display Power Override (`Follow Schedule` / `Force ON` / `Force OFF`), Sensor Display Override (`Dynamic` / `Force Water` / `Force Ambient` / `Force Both`), and Display Brightness (`10%–100%` slider).
 - **System Logs**: Review historical events, errors and system warnings.

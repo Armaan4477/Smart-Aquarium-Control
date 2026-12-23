@@ -167,31 +167,33 @@ The collector exposes a local API for data visualization and querying. All endpo
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/logs?limit=N` | Latest N log entries |
-| `GET` | `/logs?since=ISO` | Entries after a datetime |
-| `GET` | `/logs?search=TEXT` | Substring search on message |
+| `GET` | `/logs` | Serves the System Logs WebUI page (`logs.html`) |
+| `GET` | `/api/logs?limit=N` | Latest N archived SQLite log entries (max 1000) |
+| `GET` | `/api/logs?since=ISO` | Entries after a datetime |
+| `GET` | `/api/logs?search=TEXT` | Substring search on message |
+| `GET` | `/api/esp32/logs` | Live ESP32 ring-buffer logs fetched on demand from port 82 |
 
-### Collector Health & Management
+### Collector Health, Auth & Management
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Poll times, DB row counts, configuration state |
+| `GET` | `/health` | Poll times, DB row counts, local ESP32 uptime state, configuration state |
 | `POST` | `/api/force_refresh` | Manually force a fresh poll of status and logs from ESP32 |
-| `GET` | `/api/config` | Frontend configuration (ESP32 IP, etc.) |
+| `GET` | `/api/config` | Frontend configuration (ESP32 IP and port 82) |
+| `GET` / `POST` | `/api/authConfig` | Docker-local HTTP Basic Auth settings (stored in SQLite) |
+| `GET` / `POST` | `/api/ipAllowlist` | Docker-local IP allowlist (auto-saved in SQLite) |
 | `GET` | `/api/email_config` | Returns current email notification mode (`all`, `alerts_only`, `custom`, `off`), categories, and recipient |
 | `POST`| `/api/email_config` | Updates notification mode (`all`, `alerts_only`, `custom`, `off`) or individual categories |
 | `POST`| `/api/email_test` | Dispatches an immediate test email to verify SMTP configuration |
 | `GET` | `/api/maintenance` | Return maintenance mode status (active state and until time) |
 | `POST`| `/api/maintenance` | Update maintenance mode (start or stop) |
-| `ANY` | `/proxy/<path>` | Proxies ESP32 WebUI, dynamically rewriting HTML/JS to bypass Chrome's Private Network Access (PNA) restrictions |
+| `POST`| `/api/esp32/webui` | Temporarily enable/disable the ESP32's Port 80 WebUI (`5m`, `10m`, `30m`, `1H`, `Never`) |
+| `ANY` | `/api/esp32/*` | Dedicated on-demand JSON/OTA/control forwarding to ESP32 port 82 |
 ---
 
-## ESP32 Integration
+## ESP32 Integration & Multi-Page WebUI
 
-The data collector interacts with two dedicated endpoints on the ESP32 firmware (`automation.ino`) for background data aggregation:
-- `GET /api/status`: Returns calibrated temps, sensor enable flags (`internal_enabled`, `external_enabled`), relay states, override flags, error bitmasks (`active_errors`, `acknowledged_errors`) and time sync state.
-- `GET /api/logs`: Returns system logs.
-
-Additionally, the `/proxy/<path>` endpoint seamlessly routes all interactive WebUI features—such as firmware OTA updates, scheduled reboots, and configuration restores—directly to the ESP32. This ensures all management tasks can be performed securely through the Docker host without triggering browser CORS or Private Network Access (PNA) blocks.
-
-**Security**: Ensure your Raspberry Pi's IP address (e.g., `192.168.29.3`) is included in the `allowedIPs` whitelist within the ESP32 code so the collector can poll without authentication. If the IP is not whitelisted, the collector will use the `ESP32_USER` and `ESP32_PASS` credentials configured in `config.py` for HTTP Basic Authentication.
+The data collector communicates exclusively with the ESP32's dedicated **port 82** HTTP API (`apiHttpServer`)—never relying on HTML proxying or external cloud CDNs:
+- **Background Collector (`collector.py`):** Polls `/api/ping` every **30 seconds** (matching the ESP32's 3× missed-ping / 90s Port 80 fallback window), `/api/status` and `/api/logs` every 60 seconds, and `/api/status` for error/email checks every 30 seconds. Uptime is calculated locally in Docker.
+- **Multi-Page Offline WebUI (`static/`):** Mirrors the ESP32 WebUI's Material-style layout, dark/light theme, and page hierarchy (`/`, `/tempschedules`, `/mainSchedules`, `/devicesettings`, `/logs`, plus all 10 Device Settings sub-pages), fetching ESP32 data strictly **on demand** without continuous browser polling.
+- **Docker-Local Auth & IP Allowlist:** Managed via `/authconfig` and stored in SQLite (`collector_state` + `ip_allowlist`), independent of the ESP32's port 80 auth settings.
