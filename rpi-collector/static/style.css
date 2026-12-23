@@ -92,24 +92,36 @@ header p {
 }
 
 .container {
-    max-width: 1100px;
+    max-width: 1200px;
     margin: 22px auto;
-    padding: 0 16px 32px;
+    padding: 0 18px 36px;
 }
 
 .card {
     background-color: var(--card-color);
     border-radius: var(--border-radius);
     box-shadow: var(--shadow);
-    padding: 20px;
-    margin-bottom: 20px;
+    padding: 25px;
+    margin-bottom: 24px;
     transition: var(--transition);
 }
 
+.card:hover {
+    box-shadow: 0 5px 15px rgba(0,0,0,0.15);
+}
+
 .card h2, .card h3 {
-    margin-bottom: 14px;
+    margin-bottom: 16px;
     color: var(--primary-color);
     font-weight: 600;
+    border-bottom: 2px solid var(--primary-light);
+    padding-bottom: 10px;
+}
+
+.header-actions h3, .header-actions h2 {
+    border-bottom: none;
+    padding-bottom: 0;
+    margin-bottom: 0;
 }
 
 .grid-2 {
@@ -193,6 +205,28 @@ header p {
     background: rgba(255,255,255,0.28);
 }
 .btn-sm { padding: 6px 12px; font-size: 0.85rem; }
+
+.changed-indicator {
+    background-color: #fff3cd !important;
+    border-left: 4px solid var(--warning-color) !important;
+}
+
+[data-theme="dark"] .changed-indicator {
+    background-color: rgba(255, 193, 7, 0.14) !important;
+    border-left: 4px solid var(--warning-color) !important;
+}
+
+.btn.changes-pending {
+    background-color: var(--warning-color) !important;
+    color: #333 !important;
+    animation: pendingPulse 2s infinite;
+}
+
+@keyframes pendingPulse {
+    0% { transform: scale(1); }
+    50% { transform: scale(1.02); }
+    100% { transform: scale(1); }
+}
 
 .nav-grid {
     display: grid;
@@ -354,6 +388,367 @@ header p {
 @media (max-width: 768px) {
     .temperature-grid {
         grid-template-columns: 1fr;
+    }
+
+    [data-theme="dark"] {
+        --background-color: #000000;
+        --card-color: #000000;
+        --surface-alt: #000000;
+        --border-color: #222222;
+    }
+
+    [data-theme="dark"] .temperature-item:not(.error-state),
+    [data-theme="dark"] .raw-data-item,
+    [data-theme="dark"] .metric-box,
+    [data-theme="dark"] .switch-container,
+    [data-theme="dark"] .schedule-table tr,
+    [data-theme="dark"] .logs-table tr,
+    [data-theme="dark"] .logs-table tr:nth-child(even) {
+        background-color: #000000 !important;
+        border-color: #222222;
+    }
+
+    [data-theme="dark"] .temperature-item:not(.error-state):hover,
+    [data-theme="dark"] .raw-data-item:hover,
+    [data-theme="dark"] .schedule-table tr:hover,
+    [data-theme="dark"] .logs-table tr:hover {
+        background-color: #111111 !important;
+    }
+
+    [data-theme="dark"] .card {
+        border: 1px solid #1a1a1a;
+    }
+}
+
+/* ESP32-style Callout Notes, Raw Sensor Cards, Switches, Password Toggles & Footer */
+.info-note {
+    background-color: rgba(33, 150, 243, 0.1);
+    color: var(--text-color);
+    padding: 12px 15px;
+    border-radius: var(--border-radius);
+    margin-bottom: 18px;
+    font-size: 0.93rem;
+    border-left: 4px solid var(--primary-color);
+}
+.info-note a { color: var(--primary-color); font-weight: 600; text-decoration: none; }
+.info-note a:hover { text-decoration: underline; }
+
+.warning-text {
+    color: #d32f2f;
+    font-size: 0.9rem;
+    margin-top: 12px;
+    display: block;
+    text-align: center;
+    font-weight: 500;
+}
+[data-theme="dark"] .warning-text { color: var(--warning-color); }
+
+.raw-data-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+}
+.raw-data-item {
+    text-align: center;
+    padding: 16px;
+    background-color: var(--surface-alt);
+    border-radius: var(--border-radius);
+    transition: var(--transition);
+}
+.raw-data-item:hover { filter: brightness(0.97); }
+[data-theme="dark"] .raw-data-item:hover { background-color: #383838; }
+.raw-data-item.internal { border-left: 4px solid var(--success-color); }
+.raw-data-item.external { border-left: 4px solid var(--accent-color); }
+.raw-data-label { font-size: 0.95rem; color: var(--text-light); margin-bottom: 8px; font-weight: 500; }
+.raw-data-value { font-size: 1.55rem; font-weight: 700; color: var(--accent-color); }
+
+.switch-container {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 16px;
+    background: var(--surface-alt);
+    border-radius: var(--border-radius);
+    margin-bottom: 18px;
+    border: 1px solid var(--border-color);
+}
+.switch { position: relative; display: inline-block; width: 56px; height: 30px; flex-shrink: 0; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider {
+    position: absolute; cursor: pointer; inset: 0;
+    background-color: #bbb; transition: .35s; border-radius: 30px;
+}
+[data-theme="dark"] .slider { background-color: #555; }
+.slider:before {
+    position: absolute; content: ""; height: 22px; width: 22px; left: 4px; bottom: 4px;
+    background-color: #fff; transition: .35s; border-radius: 50%;
+}
+input:checked + .slider { background-color: var(--success-color); }
+input:checked + .slider:before { transform: translateX(26px); }
+
+.password-wrapper { position: relative; display: flex; align-items: center; }
+.password-wrapper input { width: 100%; padding-right: 42px; }
+.password-toggle {
+    position: absolute; right: 12px; cursor: pointer;
+    color: var(--text-light); display: flex; align-items: center; justify-content: center;
+    background: none; border: none; padding: 4px;
+}
+.password-toggle:hover { color: var(--text-color); }
+
+.footer {
+    text-align: center;
+    margin-top: 16px;
+    padding-bottom: 16px;
+    font-size: 0.85rem;
+    color: var(--text-light);
+}
+
+@media (max-width: 768px) {
+    .raw-data-grid { grid-template-columns: 1fr; gap: 14px; }
+}
+
+/* ESP32-style Day Checkboxes, Note Banner, Schedule Card Rows & Logs Table */
+.limitation-note {
+    margin-bottom: 16px;
+    padding: 11px 14px;
+    background-color: #fff3cd;
+    border-left: 4px solid var(--warning-color);
+    color: #856404;
+    border-radius: 4px;
+    font-size: 0.92rem;
+}
+
+[data-theme="dark"] .limitation-note {
+    background-color: rgba(255, 193, 7, 0.14);
+    color: #ffd54f;
+}
+
+.day-checkboxes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 18px;
+}
+
+.day-checkboxes label {
+    display: inline-flex;
+    align-items: center;
+    position: relative;
+    padding-left: 28px;
+    cursor: pointer;
+    font-size: 0.98rem;
+    user-select: none;
+    margin-right: 10px;
+}
+
+.day-checkboxes input {
+    position: absolute;
+    opacity: 0;
+    cursor: pointer;
+    height: 0;
+    width: 0;
+}
+
+.day-checkboxes .checkmark {
+    position: absolute;
+    top: 2px;
+    left: 0;
+    height: 20px;
+    width: 20px;
+    background-color: #e2e8f0;
+    border-radius: 4px;
+    transition: var(--transition);
+}
+
+[data-theme="dark"] .day-checkboxes .checkmark {
+    background-color: #3a3a3a;
+}
+
+.day-checkboxes label:hover input ~ .checkmark {
+    background-color: #cbd5e1;
+}
+
+.day-checkboxes input:checked ~ .checkmark {
+    background-color: var(--primary-color);
+}
+
+.day-checkboxes .checkmark:after {
+    content: "";
+    position: absolute;
+    display: none;
+    left: 7px;
+    top: 3px;
+    width: 5px;
+    height: 10px;
+    border: solid #ffffff;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.day-checkboxes input:checked ~ .checkmark:after {
+    display: block;
+}
+
+.schedule-table {
+    width: 100%;
+    border: none;
+    margin-top: 8px;
+}
+
+.schedule-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.schedule-table tr:first-child {
+    display: none;
+}
+
+.schedule-table tr {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: var(--card-color);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+    box-shadow: var(--shadow);
+    padding: 15px 22px;
+    transition: var(--transition);
+    width: 100%;
+    justify-content: space-between;
+}
+
+.schedule-table tr:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 5px 15px rgba(0,0,0,0.14);
+}
+
+.schedule-table td {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 0 10px;
+    border-bottom: none;
+    text-align: left;
+    font-size: 0.98rem;
+    color: var(--text-color);
+    flex: 1;
+}
+
+.schedule-table td:last-child {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 0;
+    margin: 0;
+    min-width: 230px;
+    flex: 0 0 auto;
+}
+
+.schedule-table.main-sched-table td:nth-child(4) {
+    flex: 2.3;
+}
+
+.schedule-table.main-sched-table td:nth-child(1)::before { content: "Relay"; }
+.schedule-table.main-sched-table td:nth-child(2)::before { content: "On Time"; }
+.schedule-table.main-sched-table td:nth-child(3)::before { content: "Off Time"; }
+.schedule-table.main-sched-table td:nth-child(4)::before { content: "Days"; }
+.schedule-table.main-sched-table td:nth-child(5)::before { content: "Status"; }
+
+.schedule-table.temp-sched-table td:nth-child(1)::before { content: "Relay"; }
+.schedule-table.temp-sched-table td:nth-child(2)::before { content: "On Time"; }
+.schedule-table.temp-sched-table td:nth-child(3)::before { content: "Off Time"; }
+.schedule-table.temp-sched-table td:last-child { min-width: 110px; }
+
+.schedule-table td:not(:last-child)::before {
+    font-weight: 600;
+    color: var(--text-light);
+    font-size: 0.78rem;
+    margin-bottom: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    white-space: nowrap;
+}
+
+.action-button {
+    padding: 10px 18px;
+    margin: 0;
+    border: none;
+    border-radius: 20px;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.92rem;
+    transition: var(--transition);
+    color: #fff;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.12);
+    text-align: center;
+}
+
+.action-button:hover { transform: translateY(-2px); box-shadow: 0 4px 8px rgba(0,0,0,0.18); }
+.action-button:active { transform: translateY(1px); }
+.action-button.activate { background-color: var(--success-color); color: #fff; }
+.action-button.activate:hover { background-color: #388E3C; }
+.action-button.deactivate { background-color: var(--warning-color); color: #333; }
+.action-button.deactivate:hover { background-color: #FFA000; }
+.action-button.delete { background-color: var(--error-color); color: #fff; }
+.action-button.delete:hover { background-color: #D32F2F; }
+.action-button.edit { background-color: var(--accent-color); color: #fff; }
+.action-button.edit:hover { background-color: #0288D1; }
+
+.logs-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    border-radius: var(--border-radius);
+    overflow: hidden;
+    border: 1px solid var(--border-color);
+}
+
+.logs-table th {
+    background-color: var(--primary-color);
+    color: #ffffff;
+    font-size: 0.85rem;
+    padding: 14px;
+}
+
+.logs-table td {
+    padding: 13px 14px;
+}
+
+.logs-table tr:nth-child(even) {
+    background-color: var(--surface-alt);
+}
+
+.logs-table tr:hover {
+    background-color: rgba(25, 118, 210, 0.08);
+}
+
+@media (max-width: 768px) {
+    .schedule-table tr {
+        flex-direction: column;
+        padding: 15px;
+    }
+    .schedule-table td {
+        flex-direction: row;
+        justify-content: space-between;
+        align-items: center;
+        width: 100%;
+        border-bottom: 1px solid var(--border-color);
+        padding: 10px 0;
+        text-align: right;
+        flex: none !important;
+    }
+    .schedule-table td:last-child {
+        border-bottom: none;
+        justify-content: center;
+        padding-top: 14px;
+        width: 100%;
+        min-width: 0;
+    }
+    .schedule-table td:not(:last-child)::before {
+        margin-bottom: 0;
     }
 }
 
@@ -545,12 +940,28 @@ input[type="file"],
 select,
 textarea {
     width: 100%;
-    padding: 10px 12px;
+    padding: 12px;
     border: 1px solid var(--border-color);
     border-radius: var(--border-radius);
     background-color: var(--surface-alt);
     color: var(--text-color);
-    font-size: 0.95rem;
+    font-size: 0.98rem;
+    transition: var(--transition);
+}
+
+input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 3px var(--primary-light);
+}
+
+select {
+    appearance: none;
+    background-image: url('data:image/svg+xml;utf8,<svg fill="%23757575" height="24" viewBox="0 0 24 24" width="24" xmlns="http://www.w3.org/2000/svg"><path d="M7 10l5 5 5-5z"/></svg>');
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    padding-right: 38px;
+    cursor: pointer;
 }
 
 .checkbox-row {
@@ -616,9 +1027,15 @@ th {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 16px;
+    margin-bottom: 18px;
     flex-wrap: wrap;
     gap: 10px;
+}
+
+.header-actions .button {
+    display: inline-block;
+    padding: 12px 24px;
+    font-size: 1rem;
 }
 
 #toast {
@@ -627,16 +1044,19 @@ th {
     background-color: #323232;
     color: #ffffff;
     text-align: center;
-    border-radius: var(--border-radius);
-    padding: 12px 18px;
+    border-radius: 24px;
+    padding: 12px 28px;
     position: fixed;
     z-index: 9999;
     left: 50%;
-    bottom: 24px;
-    transform: translateX(-50%);
-    font-size: 0.92rem;
+    bottom: 28px;
+    transform: translateX(-50%) translateY(80px);
+    opacity: 0;
+    transition: all 0.35s ease;
+    font-size: 0.95rem;
     box-shadow: 0 4px 14px rgba(0,0,0,0.3);
+    pointer-events: none;
 }
-#toast.show { visibility: visible; }
-#toast.success { background-color: #2e7d32; }
-#toast.error { background-color: #c62828; }
+#toast.show { visibility: visible; opacity: 1; transform: translateX(-50%) translateY(0); }
+#toast.success { background-color: var(--success-color); }
+#toast.error { background-color: var(--error-color); }

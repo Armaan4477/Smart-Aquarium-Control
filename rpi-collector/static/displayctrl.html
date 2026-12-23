@@ -5,58 +5,179 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Display Control - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
+    <style>
+        .status-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 8px;
+        }
+        .status-badge {
+            display: inline-block;
+            padding: 6px 16px;
+            border-radius: 20px;
+            font-weight: 600;
+            font-size: 0.95rem;
+            letter-spacing: 0.5px;
+        }
+        .status-badge.on  { background: rgba(76, 175, 80, 0.16); color: #2e7d32; border: 1.5px solid var(--success-color); }
+        .status-badge.off { background: rgba(244, 67, 54, 0.14); color: #c62828; border: 1.5px solid var(--error-color); }
+        [data-theme="dark"] .status-badge.on  { color: #81c784; }
+        [data-theme="dark"] .status-badge.off { color: #ef9a9a; }
+        .mode-label { color: var(--text-light); font-size: 0.9rem; }
+
+        .override-group {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 12px;
+            margin-top: 4px;
+        }
+        .sensor-override-group {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 12px;
+            margin-top: 4px;
+        }
+        .override-btn {
+            padding: 14px 8px;
+            border: 2px solid var(--border-color);
+            border-radius: var(--border-radius);
+            font-size: 0.98rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: var(--transition);
+            background: var(--surface-alt);
+            color: var(--text-color);
+        }
+        .override-btn:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.12); }
+        .override-btn.active-schedule { background: var(--primary-light); border-color: var(--primary-color); color: var(--primary-dark); }
+        .override-btn.active-on       { background: #e8f5e9; border-color: var(--success-color); color: #2e7d32; }
+        .override-btn.active-off      { background: #fce4ec; border-color: var(--error-color);   color: #c62828; }
+        .override-btn.active-ambient  { background: #e1f5fe; border-color: var(--accent-color);  color: #0277bd; }
+        .override-btn.active-both     { background: #ede7f6; border-color: #7e57c2;              color: #4527a0; }
+        [data-theme="dark"] .override-btn.active-schedule { background: rgba(33,150,243,0.22); color: #90caf9; }
+        [data-theme="dark"] .override-btn.active-on       { background: rgba(76,175,80,0.22);  color: #a5d6a7; }
+        [data-theme="dark"] .override-btn.active-off      { background: rgba(244,67,54,0.22);  color: #ef9a9a; }
+        [data-theme="dark"] .override-btn.active-ambient  { background: rgba(3,169,244,0.22);  color: #81d4fa; }
+        [data-theme="dark"] .override-btn.active-both     { background: rgba(126,87,194,0.25); color: #ce93d8; }
+
+        .brightness-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 12px;
+        }
+        .brightness-value {
+            font-size: 1.1rem;
+            font-weight: 700;
+            color: var(--primary-color);
+        }
+        .brightness-slider {
+            width: 100%;
+            height: 8px;
+            accent-color: var(--primary-color);
+            cursor: pointer;
+            background: transparent !important;
+            border: none !important;
+            padding: 0 !important;
+        }
+        .brightness-ticks {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 8px;
+            font-size: 0.78rem;
+            color: var(--text-light);
+        }
+        @media (max-width: 768px) {
+            .sensor-override-group { grid-template-columns: 1fr 1fr; }
+        }
+        @media (max-width: 600px) {
+            .override-group, .sensor-override-group { grid-template-columns: 1fr; }
+        }
+    </style>
 </head>
 <body>
     <header>
         <div class="header-bar">
             <div class="header-title">
                 <h1>Display Control</h1>
-                <p>OLED power override, sensor layout, brightness &amp; schedule</p>
+                <p>Manage OLED display schedule, layout, and brightness</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
-                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <!-- Status Card -->
+        <div class="card">
+            <div class="header-actions" style="margin-bottom:12px;">
+                <h3 style="margin:0;">Current Status</h3>
+                <button class="btn btn-sm btn-secondary" onclick="loadDisplay()">Refresh</button>
+            </div>
+            <div class="status-row">
+                <span>Display:</span>
+                <span class="status-badge" id="displayBadge">...</span>
+            </div>
+            <div class="mode-label" id="modeLabel">Loading...</div>
+            <div class="mode-label" id="sensorModeLabel" style="margin-top:4px;">Layout: Loading...</div>
+            <div class="mode-label" id="brightnessLabel" style="margin-top:4px;">Brightness: Loading...</div>
+        </div>
+
+        <!-- Display Power Override Card -->
         <div class="card">
             <h3>Display Power Override</h3>
-            <div class="actions-row">
-                <button class="btn btn-sm btn-secondary ovr-btn" data-mode="0" onclick="setOverride(0)">Follow Schedule</button>
-                <button class="btn btn-sm btn-secondary ovr-btn" data-mode="1" onclick="setOverride(1)">Force ON</button>
-                <button class="btn btn-sm btn-secondary ovr-btn" data-mode="2" onclick="setOverride(2)">Force OFF</button>
+            <p style="color:var(--text-light);font-size:0.9rem;margin-bottom:16px;">Instantly turn the OLED screen ON or OFF, or let the schedule decide.</p>
+            <div class="override-group">
+                <button class="override-btn" id="btn-follow" onclick="setOverride(0)">Follow Schedule</button>
+                <button class="override-btn" id="btn-on"     onclick="setOverride(1)">Force ON</button>
+                <button class="override-btn" id="btn-off"    onclick="setOverride(2)">Force OFF</button>
             </div>
         </div>
 
+        <!-- Sensor Display Override Card -->
         <div class="card">
-            <h3>Sensor Display Layout</h3>
-            <div class="actions-row">
-                <button class="btn btn-sm btn-secondary sens-btn" data-mode="0" onclick="setSensorMode(0)">Dynamic</button>
-                <button class="btn btn-sm btn-secondary sens-btn" data-mode="1" onclick="setSensorMode(1)">Force Water</button>
-                <button class="btn btn-sm btn-secondary sens-btn" data-mode="2" onclick="setSensorMode(2)">Force Ambient</button>
-                <button class="btn btn-sm btn-secondary sens-btn" data-mode="3" onclick="setSensorMode(3)">Force Both</button>
+            <h3>Sensor Display Override</h3>
+            <p style="color:var(--text-light);font-size:0.9rem;margin-bottom:16px;">Choose which sensor(s) to display on the OLED screen, or keep Dynamic auto-layout.</p>
+            <div class="sensor-override-group">
+                <button class="override-btn" id="btn-sensor-dynamic" onclick="setSensorMode(0)">Dynamic</button>
+                <button class="override-btn" id="btn-sensor-water"   onclick="setSensorMode(1)">Force Water</button>
+                <button class="override-btn" id="btn-sensor-ambient" onclick="setSensorMode(2)">Force Ambient</button>
+                <button class="override-btn" id="btn-sensor-both"    onclick="setSensorMode(3)">Force Both</button>
             </div>
         </div>
 
+        <!-- Display Brightness Card -->
         <div class="card">
-            <h3>OLED Brightness: <span id="brightVal">100%</span></h3>
-            <input type="range" id="brightSlider" min="10" max="100" step="10" value="100"
+            <h3>Display Brightness</h3>
+            <div class="brightness-header">
+                <span style="color:var(--text-light);font-size:0.9rem;">Adjust OLED contrast level (10% – 100%).</span>
+                <span class="brightness-value" id="brightVal">100%</span>
+            </div>
+            <input type="range" class="brightness-slider" id="brightSlider" min="10" max="100" step="10" value="100"
                    oninput="document.getElementById('brightVal').textContent = this.value + '%'"
-                   onchange="setBrightness(this.value)" style="width:100%;">
+                   onchange="setBrightness(this.value)">
+            <div class="brightness-ticks">
+                <span>10%</span><span>20%</span><span>30%</span><span>40%</span><span>50%</span>
+                <span>60%</span><span>70%</span><span>80%</span><span>90%</span><span>100%</span>
+            </div>
         </div>
 
-        <div class="card">
-            <h3>Display Schedule</h3>
+        <!-- Schedule Card -->
+        <div class="card" id="displaySchedCard">
+            <h3>Schedule</h3>
             <div class="grid-2">
                 <div class="form-group">
-                    <label for="onTime">Turn ON Time</label>
+                    <label for="onTime">Turn ON at</label>
                     <input type="time" id="onTime">
                 </div>
                 <div class="form-group">
-                    <label for="offTime">Turn OFF Time</label>
+                    <label for="offTime">Turn OFF at</label>
                     <input type="time" id="offTime">
                 </div>
             </div>
@@ -64,28 +185,58 @@
                 <input type="checkbox" id="schedEnabled">
                 <label for="schedEnabled" style="margin:0;">Schedule Enabled</label>
             </div>
-            <button class="btn" onclick="saveSchedule()">Save Display Schedule</button>
+            <button id="saveDisplaySchedBtn" class="btn" style="width:100%;" onclick="saveSchedule()">Save Schedule</button>
         </div>
     </div>
     <div id="toast"></div>
     <script>
-        function highlightButtons(sel, val) {
-            document.querySelectorAll(sel).forEach(b => {
-                b.className = 'btn btn-sm ' + (parseInt(b.dataset.mode, 10) === val ? '' : 'btn-secondary') + ' ' + sel.slice(1);
-            });
+        const modeNames = ['Power: Following schedule', 'Power: Forced ON', 'Power: Forced OFF'];
+        const sensorModeNames = ['Layout: Dynamic (Auto)', 'Layout: Forced Water Only', 'Layout: Forced Ambient Only', 'Layout: Forced Both (50/50)'];
+
+        const schedTracker = initDirtyTracker({
+            card: 'displaySchedCard',
+            btn: 'saveDisplaySchedBtn',
+            defaultLabel: 'Save Schedule',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('onTime').value,
+                document.getElementById('offTime').value,
+                document.getElementById('schedEnabled').checked
+            ])
+        });
+
+        function applyStatusUi(d) {
+            const badge = document.getElementById('displayBadge');
+            badge.textContent = d.displayOn ? 'ON' : 'OFF';
+            badge.className = 'status-badge ' + (d.displayOn ? 'on' : 'off');
+
+            const om = d.overrideMode ?? 0;
+            const sm = d.sensorDisplayMode ?? 0;
+            const br = d.brightness ?? 100;
+
+            document.getElementById('modeLabel').textContent = modeNames[om] || '';
+            document.getElementById('sensorModeLabel').textContent = sensorModeNames[sm] || '';
+            document.getElementById('brightnessLabel').textContent = 'Brightness: ' + br + '%';
+            document.getElementById('brightSlider').value = br;
+            document.getElementById('brightVal').textContent = br + '%';
+
+            document.getElementById('btn-follow').className = 'override-btn' + (om === 0 ? ' active-schedule' : '');
+            document.getElementById('btn-on').className     = 'override-btn' + (om === 1 ? ' active-on'       : '');
+            document.getElementById('btn-off').className    = 'override-btn' + (om === 2 ? ' active-off'      : '');
+
+            document.getElementById('btn-sensor-dynamic').className = 'override-btn' + (sm === 0 ? ' active-schedule' : '');
+            document.getElementById('btn-sensor-water').className   = 'override-btn' + (sm === 1 ? ' active-on'       : '');
+            document.getElementById('btn-sensor-ambient').className = 'override-btn' + (sm === 2 ? ' active-ambient'  : '');
+            document.getElementById('btn-sensor-both').className    = 'override-btn' + (sm === 3 ? ' active-both'     : '');
         }
 
         async function loadDisplay() {
             try {
                 const d = await apiJson('/api/esp32/display/schedule');
-                highlightButtons('.ovr-btn', d.overrideMode ?? 0);
-                highlightButtons('.sens-btn', d.sensorDisplayMode ?? 0);
-                const br = d.brightness ?? 100;
-                document.getElementById('brightSlider').value = br;
-                document.getElementById('brightVal').textContent = br + '%';
+                applyStatusUi(d);
                 document.getElementById('onTime').value = String(d.onHour ?? 8).padStart(2, '0') + ':' + String(d.onMinute ?? 0).padStart(2, '0');
                 document.getElementById('offTime').value = String(d.offHour ?? 22).padStart(2, '0') + ':' + String(d.offMinute ?? 0).padStart(2, '0');
                 document.getElementById('schedEnabled').checked = !!d.enabled;
+                schedTracker.markSaved();
             } catch (err) {
                 showToast('Failed to load display settings: ' + err.message, 'error');
             }
@@ -98,8 +249,8 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ overrideMode: mode })
                 });
-                highlightButtons('.ovr-btn', mode);
                 showToast('Display power override updated', 'success');
+                setTimeout(loadDisplay, 300);
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');
             }
@@ -112,8 +263,8 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ sensorDisplayMode: mode })
                 });
-                highlightButtons('.sens-btn', mode);
-                showToast('Sensor layout updated', 'success');
+                showToast('Sensor display override updated', 'success');
+                setTimeout(loadDisplay, 300);
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');
             }
@@ -126,7 +277,8 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ brightness: parseInt(val, 10) })
                 });
-                showToast('Brightness updated', 'success');
+                showToast('Display brightness set to ' + val + '%', 'success');
+                setTimeout(loadDisplay, 300);
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');
             }
@@ -147,7 +299,9 @@
                         enabled: document.getElementById('schedEnabled').checked
                     })
                 });
+                schedTracker.markSaved();
                 showToast('Display schedule saved', 'success');
+                setTimeout(loadDisplay, 300);
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');
             }

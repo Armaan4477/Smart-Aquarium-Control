@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Schedules - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,61 +16,55 @@
                 <p>Manage daily recurring equipment schedules</p>
             </div>
             <div class="header-controls">
-                <a href="/" class="btn btn-header btn-sm">Back to Dashboard</a>
-                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/" class="button">Back to Dashboard</a>
+        </div>
         <div class="card">
             <h3 id="formTitle">Add Schedule</h3>
-            <div class="grid-3">
-                <div class="form-group">
-                    <label for="relaySelect">Select Relay</label>
-                    <select id="relaySelect">
-                        <option value="1">WaveMaker</option>
-                        <option value="2">Light</option>
-                        <option value="3">Air Pump</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    <label for="onTime">Start Time</label>
-                    <input type="time" id="onTime">
-                </div>
-                <div class="form-group">
-                    <label for="offTime">End Time</label>
-                    <input type="time" id="offTime">
-                </div>
+            <div class="form-group">
+                <label for="relaySelect">Select Relay:</label>
+                <select id="relaySelect">
+                    <option value="" disabled selected>Select Relay</option>
+                    <option value="1">WaveMaker</option>
+                    <option value="2">Light</option>
+                    <option value="3">Air Pump</option>
+                </select>
             </div>
             <div class="form-group">
-                <label>Days</label>
-                <div class="days-grid" id="daysGrid"></div>
+                <label for="onTime">Start Time:</label>
+                <input type="time" id="onTime">
             </div>
-            <div class="actions-row">
-                <button id="saveBtn" class="btn" onclick="saveSchedule()">Add Schedule</button>
-                <button id="cancelBtn" class="btn btn-secondary hidden" onclick="cancelEdit()">Cancel Edit</button>
+            <div class="form-group">
+                <label for="offTime">End Time:</label>
+                <input type="time" id="offTime">
             </div>
+            <div class="form-group">
+                <label>Select Days:</label>
+                <div class="day-checkboxes" id="daysGrid"></div>
+            </div>
+            <button id="saveBtn" class="button" style="width:100%;" onclick="saveSchedule()">Add Schedule</button>
+            <button id="cancelBtn" class="button hidden" style="width:100%; margin-top:10px; background-color:#757575;" onclick="cancelEdit()">Cancel Edit</button>
         </div>
 
-        <div class="card">
-            <div class="header-actions">
-                <h3 style="margin-bottom:0;">Configured Schedules</h3>
-                <button class="btn btn-sm btn-secondary" onclick="loadSchedules()">Refresh</button>
-            </div>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Relay</th>
-                        <th>On Time</th>
-                        <th>Off Time</th>
-                        <th>Days</th>
-                        <th>Status</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody id="schedBody"></tbody>
-            </table>
+        <div class="header-actions" style="margin-top:8px;">
+            <h3 style="color:var(--primary-color); margin:0;">Configured Schedules</h3>
+            <button class="btn btn-sm btn-secondary" onclick="loadSchedules()">Refresh</button>
         </div>
+        <table class="schedule-table main-sched-table" id="schedTable">
+            <tr>
+                <th>Relay</th>
+                <th>On Time</th>
+                <th>Off Time</th>
+                <th>Days</th>
+                <th>Status</th>
+                <th>Action</th>
+            </tr>
+        </table>
     </div>
     <div id="toast"></div>
     <script>
@@ -83,8 +77,7 @@
             const g = document.getElementById('daysGrid');
             dayNames.forEach((d, i) => {
                 const lbl = document.createElement('label');
-                lbl.className = 'day-chip';
-                lbl.innerHTML = `<input type="checkbox" class="dayCb" value="${i}"> ${d}`;
+                lbl.innerHTML = `<input type="checkbox" class="dayCb" value="${i}"><span class="checkmark"></span> ${d}`;
                 g.appendChild(lbl);
             });
         }
@@ -92,38 +85,42 @@
         async function loadSchedules() {
             try {
                 allSchedules = await apiJson('/api/esp32/schedules');
-                const body = document.getElementById('schedBody');
-                body.innerHTML = '';
+                const table = document.getElementById('schedTable');
+                table.innerHTML = `<tr>
+                    <th>Relay</th>
+                    <th>On Time</th>
+                    <th>Off Time</th>
+                    <th>Days</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                </tr>`;
                 allSchedules.forEach((s, idx) => {
+                    const row = table.insertRow();
                     const relayVal = s.relay !== undefined ? s.relay : s.relayNumber;
                     const activeDays = (s.daysOfWeek || []).map((v, i) => v ? dayNames[i] : null).filter(Boolean).join(', ');
-                    const tr = document.createElement('tr');
-                    tr.innerHTML = `
-                        <td>${relayNames[relayVal] || relayVal}</td>
-                        <td>${String(s.onHour).padStart(2, '0')}:${String(s.onMinute).padStart(2, '0')}</td>
-                        <td>${String(s.offHour).padStart(2, '0')}:${String(s.offMinute).padStart(2, '0')}</td>
-                        <td>${activeDays}</td>
-                        <td><span class="badge ${s.enabled ? 'badge-ok' : 'badge-warn'}">${s.enabled ? 'Active' : 'Inactive'}</span></td>
-                        <td class="actions-row"></td>
-                    `;
-                    const act = tr.lastElementChild;
+                    row.insertCell(0).textContent = relayNames[relayVal] || relayVal;
+                    row.insertCell(1).textContent = `${String(s.onHour).padStart(2, '0')}:${String(s.onMinute).padStart(2, '0')}`;
+                    row.insertCell(2).textContent = `${String(s.offHour).padStart(2, '0')}:${String(s.offMinute).padStart(2, '0')}`;
+                    row.insertCell(3).textContent = activeDays;
+                    row.insertCell(4).textContent = s.enabled ? 'Active' : 'Inactive';
+
+                    const act = row.insertCell(5);
                     const tBtn = document.createElement('button');
-                    tBtn.className = 'btn btn-sm ' + (s.enabled ? 'btn-warning' : 'btn-success');
+                    tBtn.className = 'action-button ' + (s.enabled ? 'deactivate' : 'activate');
                     tBtn.textContent = s.enabled ? 'Deactivate' : 'Activate';
                     tBtn.onclick = () => toggleSchedule(idx, !s.enabled);
 
                     const eBtn = document.createElement('button');
-                    eBtn.className = 'btn btn-sm';
+                    eBtn.className = 'action-button edit';
                     eBtn.textContent = 'Edit';
                     eBtn.onclick = () => startEdit(idx);
 
                     const dBtn = document.createElement('button');
-                    dBtn.className = 'btn btn-sm btn-danger';
+                    dBtn.className = 'action-button delete';
                     dBtn.textContent = 'Delete';
                     dBtn.onclick = () => deleteSchedule(idx);
 
                     act.append(tBtn, eBtn, dBtn);
-                    body.appendChild(tr);
                 });
             } catch (err) {
                 showToast('Failed to load schedules: ' + err.message, 'error');
@@ -146,6 +143,7 @@
 
         function cancelEdit() {
             editingId = null;
+            document.getElementById('relaySelect').value = '';
             document.getElementById('onTime').value = '';
             document.getElementById('offTime').value = '';
             document.querySelectorAll('.dayCb').forEach(cb => { cb.checked = false; });
@@ -159,8 +157,8 @@
             const onTime = document.getElementById('onTime').value;
             const offTime = document.getElementById('offTime').value;
             const days = Array.from(document.querySelectorAll('.dayCb')).map(cb => cb.checked);
-            if (!onTime || !offTime || days.every(d => !d)) {
-                return showToast('Please fill start time, end time, and at least one day', 'error');
+            if (!relay || !onTime || !offTime || days.every(d => !d)) {
+                return showToast('Please select a relay, start time, end time, and at least one day', 'error');
             }
             const url = editingId !== null ? '/api/esp32/schedule/edit' : '/api/esp32/schedule/add';
             const body = { relay, onTime, offTime, days };

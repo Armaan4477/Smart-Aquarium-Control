@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NTP Time Settings - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,12 +16,14 @@
                 <p>Manage ESP32 hardware RTC &amp; NTP synchronization</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
         <div class="card">
             <div class="header-actions">
                 <h3 style="margin-bottom:0;">Current ESP32 Time</h3>
@@ -34,7 +36,7 @@
             </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="ntpCfgCard">
             <h3>NTP Server &amp; Timezone</h3>
             <div class="grid-2">
                 <div class="form-group">
@@ -47,13 +49,23 @@
                 </div>
             </div>
             <div class="actions-row">
-                <button class="btn" onclick="saveNtp()">Save NTP Config</button>
+                <button id="saveNtpBtn" class="btn" onclick="saveNtp()">Save NTP Config</button>
                 <button class="btn btn-secondary" onclick="testNtp()">Test NTP Server</button>
             </div>
         </div>
     </div>
     <div id="toast"></div>
     <script>
+        const ntpTracker = initDirtyTracker({
+            card: 'ntpCfgCard',
+            btn: 'saveNtpBtn',
+            defaultLabel: 'Save NTP Config',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('ntpServer').value,
+                document.getElementById('ntpTz').value
+            ])
+        });
+
         async function loadTime() {
             try {
                 const t = await apiJson('/api/esp32/time');
@@ -68,6 +80,7 @@
                 const d = await apiJson('/api/esp32/ntpConfig');
                 document.getElementById('ntpServer').value = d.server || '';
                 document.getElementById('ntpTz').value = d.timezone || '';
+                ntpTracker.markSaved();
             } catch (e) {}
         }
 
@@ -105,6 +118,7 @@
                         timezone: document.getElementById('ntpTz').value.trim()
                     })
                 });
+                ntpTracker.markSaved();
                 showToast('NTP config saved', 'success');
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');

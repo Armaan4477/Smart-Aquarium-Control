@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Temp Control &amp; Calibration - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,65 +16,98 @@
                 <p>Enable sensors and calibrate temperature offsets</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button" onclick="return confirmLeave()">Back to Device Settings</a>
+        </div>
         <div class="card">
-            <div class="header-actions">
+            <div class="header-actions" style="margin-bottom:16px;">
                 <h3 style="margin-bottom:0;">Live Sensor Readings</h3>
                 <button class="btn btn-sm btn-secondary" onclick="loadRaw()">Refresh Readings</button>
             </div>
-            <div class="grid-2">
-                <div class="metric-box">
-                    <span class="metric-label">Water (Raw / Calibrated)</span>
-                    <span class="metric-value" id="waterRaw">--</span>
+            <div class="raw-data-grid">
+                <div class="raw-data-item internal">
+                    <div class="raw-data-label">Water (Raw / Calibrated)</div>
+                    <div class="raw-data-value" id="waterRaw">--</div>
                 </div>
-                <div class="metric-box">
-                    <span class="metric-label">Ambient (Raw / Calibrated)</span>
-                    <span class="metric-value" id="extRaw">--</span>
+                <div class="raw-data-item external">
+                    <div class="raw-data-label">Ambient (Raw / Calibrated)</div>
+                    <div class="raw-data-value" id="extRaw">--</div>
                 </div>
             </div>
         </div>
 
         <div class="card">
             <h3>Sensor Enable / Disable</h3>
-            <p style="font-size:0.88rem; color:var(--text-light); margin-bottom:12px;">
+            <div class="info-note">
                 Changes are saved automatically when toggled. Disabling a disconnected sensor suppresses sensor fault alerts.
-            </p>
-            <div class="checkbox-row">
-                <input type="checkbox" id="intEnabled" onchange="onSensorToggle(this)">
-                <label for="intEnabled" style="margin:0;">Enable Water Sensor</label>
             </div>
-            <div class="checkbox-row" style="margin-bottom:0;">
-                <input type="checkbox" id="extEnabled" onchange="onSensorToggle(this)">
-                <label for="extEnabled" style="margin:0;">Enable Ambient Sensor</label>
+            <div class="raw-data-grid">
+                <div class="switch-container" style="margin-bottom:0;">
+                    <label for="intEnabled" style="font-weight:600; cursor:pointer;">Enable Water Sensor</label>
+                    <label class="switch">
+                        <input type="checkbox" id="intEnabled" onchange="onSensorToggle(this)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="switch-container" style="margin-bottom:0;">
+                    <label for="extEnabled" style="font-weight:600; cursor:pointer;">Enable Ambient Sensor</label>
+                    <label class="switch">
+                        <input type="checkbox" id="extEnabled" onchange="onSensorToggle(this)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
             </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="calCard">
             <h3>Calibration Settings</h3>
             <div class="form-group">
                 <label for="intOffset">Water Offset (°C)</label>
-                <input type="number" step="0.01" min="-10" max="10" id="intOffset">
+                <input type="number" step="0.01" min="-10" max="10" id="intOffset" oninput="checkForCalibrationChanges()">
             </div>
             <div class="form-group">
                 <label for="extOffset">Ambient Offset (°C)</label>
-                <input type="number" step="0.01" min="-10" max="10" id="extOffset">
+                <input type="number" step="0.01" min="-10" max="10" id="extOffset" oninput="checkForCalibrationChanges()">
             </div>
-            <button class="btn" onclick="saveOffsets()">Save Calibration</button>
+            <button id="saveCalBtn" class="btn" onclick="saveOffsets()">Save Calibration</button>
         </div>
     </div>
     <div id="toast"></div>
     <script>
+        let userChangedCalibration = false;
         let savedState = {
             internalEnabled: true,
             externalEnabled: true,
             internalOffset: 0,
             externalOffset: 0
         };
+
+        function confirmLeave() {
+            if (userChangedCalibration) {
+                return confirm('You have unsaved calibration changes. Are you sure you want to leave?');
+            }
+            return true;
+        }
+
+        function checkForCalibrationChanges() {
+            const curInt = parseFloat(document.getElementById('intOffset').value);
+            const curExt = parseFloat(document.getElementById('extOffset').value);
+            const changed =
+                isNaN(curInt) || isNaN(curExt) ||
+                Math.abs(curInt - savedState.internalOffset) > 0.001 ||
+                Math.abs(curExt - savedState.externalOffset) > 0.001;
+            userChangedCalibration = changed;
+            const card = document.getElementById('calCard');
+            const btn = document.getElementById('saveCalBtn');
+            card.classList.toggle('changed-indicator', changed);
+            btn.classList.toggle('changes-pending', changed);
+            btn.textContent = changed ? 'Save Changes' : 'Save Calibration';
+        }
 
         async function loadSettings() {
             try {
@@ -89,6 +122,7 @@
                 document.getElementById('extEnabled').checked = savedState.externalEnabled;
                 document.getElementById('intOffset').value = savedState.internalOffset.toFixed(2);
                 document.getElementById('extOffset').value = savedState.externalOffset.toFixed(2);
+                checkForCalibrationChanges();
             } catch (err) {
                 showToast('Failed to load calibration: ' + err.message, 'error');
             }
@@ -163,6 +197,7 @@
                 });
                 savedState.internalOffset = intOff;
                 savedState.externalOffset = extOff;
+                checkForCalibrationChanges();
                 showToast('Calibration offsets saved', 'success');
                 loadRaw();
             } catch (err) {

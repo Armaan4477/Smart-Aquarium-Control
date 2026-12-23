@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Wi-Fi Configuration - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,12 +16,14 @@
                 <p>Manage ESP32 STA &amp; AP network settings</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
         <div class="card">
             <h3>Current Wi-Fi Status</h3>
             <div class="relay-row"><span>Connected SSID</span><strong id="curSsid">--</strong></div>
@@ -29,7 +31,7 @@
             <div class="relay-row"><span>Signal (RSSI)</span><strong id="curRssi">--</strong></div>
         </div>
 
-        <div class="card">
+        <div class="card" id="wifiCfgCard">
             <div class="header-actions">
                 <h3 style="margin-bottom:0;">STA Credentials</h3>
                 <button class="btn btn-sm btn-secondary" onclick="scanWifi()">Scan Networks</button>
@@ -56,22 +58,35 @@
                     <input type="password" id="apPass">
                 </div>
             </div>
-            <button class="btn" onclick="saveWifi()">Save Wi-Fi Config</button>
+            <button id="saveWifiBtn" class="btn" onclick="saveWifi()">Save Wi-Fi Config</button>
         </div>
     </div>
     <div id="toast"></div>
     <script>
+        const wifiTracker = initDirtyTracker({
+            card: 'wifiCfgCard',
+            btn: 'saveWifiBtn',
+            defaultLabel: 'Save Wi-Fi Config',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('staSsid').value,
+                document.getElementById('staPass').value,
+                document.getElementById('apSsid').value,
+                document.getElementById('apPass').value
+            ])
+        });
+
         async function loadWifi() {
             try {
                 const [st, cfg] = await Promise.all([
                     apiJson('/api/esp32/wifi/status'),
                     apiJson('/api/esp32/wifi/config')
                 ]);
-                document.getElementById('curSsid').textContent = st.ssid || '--';
+                document.getElementById('curSsid').textContent = st.ssid || (st.status === 'connected' ? cfg.ssid : '') || '--';
                 document.getElementById('curIp').textContent = st.ip || '--';
                 document.getElementById('curRssi').textContent = st.rssi !== undefined ? (st.rssi + ' dBm') : '--';
                 document.getElementById('staSsid').value = cfg.ssid || '';
                 document.getElementById('apSsid').value = cfg.apSsid || '';
+                wifiTracker.markSaved();
             } catch (err) {
                 showToast('Failed to load Wi-Fi info: ' + err.message, 'error');
             }
@@ -89,7 +104,10 @@
                     b.className = 'btn btn-sm btn-secondary';
                     b.style.margin = '4px';
                     b.textContent = `${n.ssid} (${n.rssi} dBm)`;
-                    b.onclick = () => { document.getElementById('staSsid').value = n.ssid; };
+                    b.onclick = () => {
+                        document.getElementById('staSsid').value = n.ssid;
+                        wifiTracker.check();
+                    };
                     box.appendChild(b);
                 });
             } catch (err) {
@@ -109,6 +127,7 @@
                         apPassword: document.getElementById('apPass').value
                     })
                 });
+                wifiTracker.markSaved();
                 showToast('Wi-Fi config saved', 'success');
             } catch (err) {
                 showToast('Failed to save: ' + err.message, 'error');

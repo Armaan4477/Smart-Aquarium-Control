@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Docker &amp; Collector Config - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,12 +16,14 @@
                 <p>Port 80 WebServer override, ESP32 integration &amp; maintenance mode</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
         <!-- Port 80 WebUI Temporary Override -->
         <div class="card">
             <div class="header-actions">
@@ -55,7 +57,7 @@
         </div>
 
         <!-- ESP32 Docker Integration -->
-        <div class="card">
+        <div class="card" id="dockerCfgCard">
             <h3>ESP32 Docker Integration</h3>
             <div class="checkbox-row">
                 <input type="checkbox" id="dockerEnabled" onchange="toggleDockerWarning()">
@@ -64,7 +66,7 @@
             <div id="dockerDisableWarning" class="error-banner hidden" style="margin-bottom:12px;">
                 <span>Warning: Disabling Docker integration will cut off the Docker container's access to the ESP32 (live status, logs, and controls from Docker will stop working). The ESP32 will automatically start its Port 80 WebUI so you can re-enable it directly from the ESP32.</span>
             </div>
-            <button class="btn" onclick="saveDockerConfig()">Save ESP32 Docker Setting</button>
+            <button id="saveDockerCfgBtn" class="btn" onclick="saveDockerConfig()">Save ESP32 Docker Setting</button>
         </div>
 
         <!-- Maintenance Mode -->
@@ -89,6 +91,13 @@
     </div>
     <div id="toast"></div>
     <script>
+        const dockerTracker = initDirtyTracker({
+            card: 'dockerCfgCard',
+            btn: 'saveDockerCfgBtn',
+            defaultLabel: 'Save ESP32 Docker Setting',
+            getSnapshot: () => String(document.getElementById('dockerEnabled').checked)
+        });
+
         async function loadWebUiStatus() {
             try {
                 const s = await apiJson('/api/esp32/status');
@@ -132,6 +141,7 @@
                 const d = await apiJson('/api/esp32/dockerConfig');
                 document.getElementById('dockerEnabled').checked = !!d.enabled;
                 toggleDockerWarning();
+                dockerTracker.markSaved();
             } catch (e) {}
         }
 
@@ -152,6 +162,7 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ enabled })
                 });
+                dockerTracker.markSaved();
                 showToast(enabled ? 'ESP32 Docker config saved' : 'Docker integration disabled; ESP32 Port 80 WebUI will start', 'success');
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');

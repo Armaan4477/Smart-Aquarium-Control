@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Firmware Update (OTA) - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
     <style>
         .progress-container {
             width: 100%;
@@ -38,12 +38,14 @@
                 <p>Upload new ESP32 firmware or roll back partition</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
         <div id="pendingBanner" class="error-banner hidden" style="border-color:var(--warning-color); color:var(--warning-color); background:rgba(255,193,7,0.12);">
             <span>A firmware update is scheduled to install at midnight.</span>
             <button id="cancelSchedBtn" class="btn btn-danger btn-sm" onclick="cancelScheduledOta()">Cancel Scheduled Update</button>
@@ -61,18 +63,22 @@
 
         <div class="card">
             <h3>Upload Firmware (.bin)</h3>
+            <div class="info-note">
+                <strong>Tip:</strong> It is highly recommended to <a href="/backuprestore">backup your configuration</a> before performing an OTA update.
+            </div>
             <div class="form-group">
-                <label for="binFile">Select .bin File</label>
+                <label for="binFile">Compiled .bin File:</label>
                 <input type="file" id="binFile" accept=".bin">
             </div>
             <div id="progressWrap" class="progress-container hidden">
                 <div id="progressBar" class="progress-bar">0%</div>
             </div>
             <div class="actions-row">
-                <button id="uploadNowBtn" class="btn" onclick="uploadFirmware(false)">Update Now</button>
-                <button id="uploadSchedBtn" class="btn btn-secondary" onclick="uploadFirmware(true)">Schedule for Midnight</button>
+                <button id="uploadNowBtn" class="button" style="flex:1; background-color:var(--success-color);" onclick="uploadFirmware(false)">Update Now</button>
+                <button id="uploadSchedBtn" class="button" style="flex:1;" onclick="uploadFirmware(true)">Schedule for Midnight</button>
             </div>
-            <p id="otaMsg" style="margin-top:12px; color:var(--text-light);"></p>
+            <span class="warning-text">Do not close this page or turn off the device during update!</span>
+            <p id="otaMsg" style="margin-top:12px; color:var(--text-light); text-align:center;"></p>
         </div>
     </div>
     <div id="toast"></div>

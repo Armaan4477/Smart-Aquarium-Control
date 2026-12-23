@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Device Settings - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
     <style>
         .section-subtitle {
             color: var(--text-light);
@@ -46,12 +46,14 @@
                 <p>Configure hardware, display, alerts, and system settings</p>
             </div>
             <div class="header-controls">
-                <a href="/" class="btn btn-header btn-sm">Back to Dashboard</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/" class="button">Back to Dashboard</a>
+        </div>
         <!-- Card 1: System Management -->
         <div class="card">
             <h3>System Management</h3>

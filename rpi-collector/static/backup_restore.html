@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Backup &amp; Restore - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,16 +16,20 @@
                 <p>Export or restore ESP32 schedules and settings</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
         <div class="card">
             <h3>Download Backup</h3>
-            <p style="margin-bottom:12px; color:var(--text-light);">Download all schedules, calibration, display, and network configuration as JSON.</p>
-            <button class="btn" onclick="downloadBackup()">Download Backup JSON</button>
+            <div class="info-note">
+                Includes all equipment schedules, temporary schedules, display settings, sensor calibration, and network configuration.
+            </div>
+            <button class="button" style="width:100%;" onclick="downloadBackup()">Download Backup JSON</button>
         </div>
 
         <div class="card">
@@ -35,10 +39,11 @@
                 <input type="file" id="backupFile" accept=".json,application/json">
             </div>
             <div class="actions-row">
-                <button class="btn btn-secondary" onclick="checkBackup()">Validate Backup</button>
-                <button class="btn btn-warning" onclick="restoreBackup()">Restore Backup</button>
+                <button class="button" style="flex:1; background-color:#607D8B;" onclick="checkBackup()">Validate Backup</button>
+                <button class="button override" style="flex:1;" onclick="restoreBackup()">Restore Backup</button>
             </div>
-            <p id="restoreStatus" style="margin-top:12px; color:var(--text-light);"></p>
+            <span class="warning-text">Restoring a backup will overwrite existing settings and automatically reboot the ESP32.</span>
+            <p id="restoreStatus" style="margin-top:12px; color:var(--text-light); text-align:center;"></p>
         </div>
     </div>
     <div id="toast"></div>

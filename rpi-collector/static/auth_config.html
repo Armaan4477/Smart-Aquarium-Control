@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Auth &amp; IP Allowlist - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,13 +16,15 @@
                 <p>Docker WebUI authentication &amp; IP allowlist (stored locally in SQLite)</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
-        <div class="card">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <div class="card" id="authCfgCard">
             <h3>Docker WebUI Authentication</h3>
             <div class="checkbox-row">
                 <input type="checkbox" id="authEnabled">
@@ -38,7 +40,7 @@
                     <input type="password" id="authPass" maxlength="31">
                 </div>
             </div>
-            <button class="btn" onclick="saveAuth()">Save Auth Settings</button>
+            <button id="saveAuthBtn" class="btn" onclick="saveAuth()">Save Auth Settings</button>
         </div>
 
         <div class="card">
@@ -74,6 +76,17 @@
     </div>
     <div id="toast"></div>
     <script>
+        const authTracker = initDirtyTracker({
+            card: 'authCfgCard',
+            btn: 'saveAuthBtn',
+            defaultLabel: 'Save Auth Settings',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('authEnabled').checked,
+                document.getElementById('authUser').value,
+                document.getElementById('authPass').value
+            ])
+        });
+
         let allowlist = [];
         let detectedIp = '';
 
@@ -89,6 +102,7 @@
                     const prev = allowlist.slice();
                     allowlist.splice(idx, 1);
                     renderList();
+                authTracker.markSaved();
                     const ok = await saveAllowlist('IP removed');
                     if (!ok) { allowlist = prev; renderList(); }
                 };
@@ -108,6 +122,7 @@
                 document.getElementById('myIp').textContent = detectedIp || 'Unknown';
                 allowlist = Array.isArray(list) ? list : [];
                 renderList();
+                authTracker.markSaved();
             } catch (err) {
                 showToast('Failed to load: ' + err.message, 'error');
             }
@@ -132,6 +147,7 @@
             } else {
                 allowlist = prev;
                 renderList();
+                authTracker.markSaved();
             }
         }
 
@@ -147,6 +163,7 @@
                     })
                 });
                 document.getElementById('authPass').value = '';
+                authTracker.markSaved();
                 showToast('Docker auth settings saved', 'success');
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');

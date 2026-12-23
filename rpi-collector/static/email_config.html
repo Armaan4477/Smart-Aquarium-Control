@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Email Alert Configuration - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,14 +16,16 @@
                 <p>Choose whether Docker or the ESP32 sends email alerts</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
         <!-- Sender Selection -->
-        <div class="card">
+        <div class="card" id="senderCard">
             <h3>Email Sender Mode</h3>
             <div class="form-group">
                 <label for="senderSource">Who should send emails?</label>
@@ -82,7 +84,7 @@
                 <label for="prefOffline" style="margin:0;">ESP32 Offline Alerts</label>
             </div>
             <div class="actions-row">
-                <button class="btn" onclick="saveAllEmail()">Save Email Settings</button>
+                <button id="saveDockerEmailBtn" class="btn" onclick="saveAllEmail()">Save Email Settings</button>
                 <button class="btn btn-secondary" onclick="testDockerEmail()">Send Docker Test Email</button>
             </div>
         </div>
@@ -102,17 +104,39 @@
                 <label for="espRecipient">Recipient Email</label>
                 <input type="email" id="espRecipient">
             </div>
-            <button class="btn" onclick="saveAllEmail()">Save Email Settings</button>
+            <button id="saveEspEmailBtn" class="btn" onclick="saveAllEmail()">Save Email Settings</button>
         </div>
 
         <!-- Disabled Mode Save -->
         <div class="card hidden" id="offEmailCard">
             <p style="margin-bottom:12px; color:var(--text-light);">Both Docker Collector and ESP32 direct email alerts will be disabled.</p>
-            <button class="btn" onclick="saveAllEmail()">Save Email Settings</button>
+            <button id="saveOffEmailBtn" class="btn" onclick="saveAllEmail()">Save Email Settings</button>
         </div>
     </div>
     <div id="toast"></div>
     <script>
+        const emailTracker = initDirtyTracker({
+            cards: ['senderCard', 'dockerEmailCard', 'esp32EmailCard', 'offEmailCard'],
+            btns: ['saveDockerEmailBtn', 'saveEspEmailBtn', 'saveOffEmailBtn'],
+            defaultLabel: 'Save Email Settings',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('senderSource').value,
+                document.getElementById('smtpHost').value,
+                document.getElementById('smtpPort').value,
+                document.getElementById('smtpSender').value,
+                document.getElementById('smtpPass').value,
+                document.getElementById('smtpRecipient').value,
+                document.getElementById('smtpSubject').value,
+                document.getElementById('smtpInterval').value,
+                document.getElementById('prefStatus').checked,
+                document.getElementById('prefErrors').checked,
+                document.getElementById('prefOffline').checked,
+                document.getElementById('espSenderAccount').value,
+                document.getElementById('espSenderPassword').value,
+                document.getElementById('espRecipient').value
+            ])
+        });
+
         function onSenderChange() {
             const src = document.getElementById('senderSource').value;
             document.getElementById('dockerEmailCard').classList.toggle('hidden', src !== 'docker');
@@ -161,6 +185,7 @@
                 document.getElementById('senderSource').value = 'off';
             }
             onSenderChange();
+            emailTracker.markSaved();
         }
 
         async function saveAllEmail() {
@@ -232,6 +257,7 @@
                     }).catch(() => {});
                 }
                 document.getElementById('smtpPass').value = '';
+                emailTracker.markSaved();
                 showToast('Email settings saved', 'success');
             } catch (err) {
                 showToast('Failed to save: ' + err.message, 'error');

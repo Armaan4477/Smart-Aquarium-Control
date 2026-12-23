@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Auto-Reboot - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,17 +16,22 @@
                 <p>Schedule automatic periodic ESP32 restarts</p>
             </div>
             <div class="header-controls">
-                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
             </div>
         </div>
     </header>
     <div class="container">
-        <div class="card">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <div class="card" id="autoRebootCard">
             <h3>Reboot Schedule</h3>
-            <div class="checkbox-row">
-                <input type="checkbox" id="rbEnabled">
-                <label for="rbEnabled" style="margin:0;">Enable Auto-Reboot</label>
+            <div class="switch-container">
+                <label for="rbEnabled" style="font-weight:600; cursor:pointer;">Enable Auto-Reboot</label>
+                <label class="switch">
+                    <input type="checkbox" id="rbEnabled">
+                    <span class="slider"></span>
+                </label>
             </div>
             <div class="form-group">
                 <label for="rbTime">Reboot Time</label>
@@ -34,20 +39,30 @@
             </div>
             <div class="form-group">
                 <label>Days</label>
-                <div class="days-grid" id="daysGrid"></div>
+                <div class="day-checkboxes" id="daysGrid"></div>
             </div>
-            <button class="btn" onclick="saveAutoReboot()">Save Auto-Reboot</button>
+            <button id="saveAutoRebootBtn" class="btn" style="width:100%;" onclick="saveAutoReboot()">Save Auto-Reboot</button>
         </div>
     </div>
     <div id="toast"></div>
     <script>
+        const rbTracker = initDirtyTracker({
+            card: 'autoRebootCard',
+            btn: 'saveAutoRebootBtn',
+            defaultLabel: 'Save Auto-Reboot',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('rbEnabled').checked,
+                document.getElementById('rbTime').value,
+                Array.from(document.querySelectorAll('.dayCb')).map(cb => cb.checked)
+            ])
+        });
+
         const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
         function initDays() {
             const g = document.getElementById('daysGrid');
             dayNames.forEach((d, i) => {
                 const lbl = document.createElement('label');
-                lbl.className = 'day-chip';
-                lbl.innerHTML = `<input type="checkbox" class="dayCb" value="${i}"> ${d}`;
+                lbl.innerHTML = `<input type="checkbox" class="dayCb" value="${i}"><span class="checkmark"></span> ${d}`;
                 g.appendChild(lbl);
             });
         }
@@ -58,6 +73,7 @@
                 document.getElementById('rbEnabled').checked = !!d.enabled;
                 document.getElementById('rbTime').value = String(d.hour ?? 3).padStart(2, '0') + ':' + String(d.minute ?? 0).padStart(2, '0');
                 document.querySelectorAll('.dayCb').forEach((cb, i) => { cb.checked = !!(d.days && d.days[i]); });
+                rbTracker.markSaved();
             } catch (err) {
                 showToast('Failed to load: ' + err.message, 'error');
             }
@@ -78,6 +94,7 @@
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body: params.toString()
                 });
+                rbTracker.markSaved();
                 showToast('Auto-reboot saved', 'success');
             } catch (err) {
                 showToast('Failed to save: ' + err.message, 'error');

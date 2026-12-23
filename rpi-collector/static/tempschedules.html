@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Temporary Schedules - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.8">
 </head>
 <body>
     <header>
@@ -16,52 +16,51 @@
                 <p>One-time schedules (auto-removed after completion)</p>
             </div>
             <div class="header-controls">
-                <a href="/" class="btn btn-header btn-sm">Back to Dashboard</a>
-                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
     <div class="container">
+        <div class="header-actions">
+            <a href="/" class="button">Back to Dashboard</a>
+        </div>
         <div class="card">
-            <h3>Add Temporary Schedule</h3>
-            <div class="grid-3">
-                <div class="form-group">
-                    <label for="relaySelect">Relay</label>
-                    <select id="relaySelect">
-                        <option value="1">WaveMaker</option>
-                        <option value="2">Light</option>
-                        <option value="3">Air Pump</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    <label for="onTime">Start Time (Optional)</label>
-                    <input type="time" id="onTime">
-                </div>
-                <div class="form-group">
-                    <label for="offTime">End Time (Optional)</label>
-                    <input type="time" id="offTime">
-                </div>
+            <h3>Add Temporary Schedule (One-time only)</h3>
+            <div class="limitation-note">
+                <strong>Note:</strong> Each relay can have a maximum of 2 temporary schedules at a time.
             </div>
-            <button class="btn" onclick="addTempSchedule()">Add Temporary Schedule</button>
+            <div class="form-group">
+                <label for="relaySelect">Select Relay:</label>
+                <select id="relaySelect">
+                    <option value="" disabled selected>Select Relay</option>
+                    <option value="1">WaveMaker</option>
+                    <option value="2">Light</option>
+                    <option value="3">Air Pump</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="onTime">Start Time (optional):</label>
+                <input type="time" id="onTime">
+            </div>
+            <div class="form-group">
+                <label for="offTime">End Time (optional):</label>
+                <input type="time" id="offTime">
+            </div>
+            <button class="button" style="width:100%;" onclick="addTempSchedule()">Add Temporary Schedule</button>
         </div>
 
-        <div class="card">
-            <div class="header-actions">
-                <h3 style="margin-bottom:0;">Active Temporary Schedules</h3>
-                <button class="btn btn-sm btn-secondary" onclick="loadTempSchedules()">Refresh</button>
-            </div>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Relay</th>
-                        <th>On Time</th>
-                        <th>Off Time</th>
-                        <th>Action</th>
-                    </tr>
-                </thead>
-                <tbody id="tempTable"></tbody>
-            </table>
+        <div class="header-actions" style="margin-top:8px;">
+            <h3 style="color:var(--primary-color); margin:0;">Active Temporary Schedules</h3>
+            <button class="btn btn-sm btn-secondary" onclick="loadTempSchedules()">Refresh</button>
         </div>
+        <table class="schedule-table temp-sched-table" id="tempTable">
+            <tr>
+                <th>Relay</th>
+                <th>On Time</th>
+                <th>Off Time</th>
+                <th>Action</th>
+            </tr>
+        </table>
     </div>
     <div id="toast"></div>
     <script>
@@ -70,15 +69,26 @@
         async function loadTempSchedules() {
             try {
                 const list = await apiJson('/api/esp32/temp-schedules');
-                const body = document.getElementById('tempTable');
-                body.innerHTML = '';
+                const table = document.getElementById('tempTable');
+                table.innerHTML = `<tr>
+                    <th>Relay</th>
+                    <th>On Time</th>
+                    <th>Off Time</th>
+                    <th>Action</th>
+                </tr>`;
                 list.forEach(s => {
-                    const onStr = s.hasOnTime ? String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0') : '--';
-                    const offStr = s.hasOffTime ? String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0') : '--';
-                    const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${relayNames[s.relay] || s.relay}</td><td>${onStr}</td><td>${offStr}</td><td><button class="btn btn-sm btn-danger">Delete</button></td>`;
-                    tr.querySelector('button').onclick = () => deleteTemp(s.id);
-                    body.appendChild(tr);
+                    const row = table.insertRow();
+                    const onStr = s.hasOnTime ? String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0') : 'Not Set';
+                    const offStr = s.hasOffTime ? String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0') : 'Not Set';
+                    row.insertCell(0).textContent = relayNames[s.relay] || s.relay;
+                    row.insertCell(1).textContent = onStr;
+                    row.insertCell(2).textContent = offStr;
+                    const act = row.insertCell(3);
+                    const dBtn = document.createElement('button');
+                    dBtn.className = 'action-button delete';
+                    dBtn.textContent = 'Delete';
+                    dBtn.onclick = () => deleteTemp(s.id);
+                    act.appendChild(dBtn);
                 });
             } catch (err) {
                 showToast('Failed to load: ' + err.message, 'error');
@@ -86,18 +96,18 @@
         }
 
         async function addTempSchedule() {
-            const relay = parseInt(document.getElementById('relaySelect').value, 10);
+            const relayVal = document.getElementById('relaySelect').value;
             const onTime = document.getElementById('onTime').value || null;
             const offTime = document.getElementById('offTime').value || null;
-            if (!onTime && !offTime) {
-                return showToast('Provide at least Start Time or End Time', 'error');
-            }
+            if (!relayVal) return showToast('Please select a relay', 'error');
+            if (!onTime && !offTime) return showToast('Provide at least Start Time or End Time', 'error');
             try {
                 await apiJson('/api/esp32/temp-schedule/add', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ relay, onTime, offTime })
+                    body: JSON.stringify({ relay: parseInt(relayVal, 10), onTime, offTime })
                 });
+                document.getElementById('relaySelect').value = '';
                 document.getElementById('onTime').value = '';
                 document.getElementById('offTime').value = '';
                 showToast('Temporary schedule added', 'success');

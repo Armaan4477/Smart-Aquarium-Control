@@ -30,7 +30,7 @@
 #include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.1.0"
+#define FIRMWARE_VERSION "V21.1.1"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -3735,10 +3735,13 @@ esp_err_t handleSaveWifiConfig(httpd_req_t* req) {
 
 esp_err_t handleGetWifiStatus(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
-  char buf[96];
+  char buf[192];
   if (WiFi.status() == WL_CONNECTED) {
     IPAddress ip = WiFi.localIP();
-    snprintf(buf, sizeof(buf), "{\"status\":\"connected\",\"ip\":\"%u.%u.%u.%u\"}", ip[0], ip[1], ip[2], ip[3]);
+    snprintf(buf, sizeof(buf),
+             "{\"status\":\"connected\",\"ip\":\"%u.%u.%u.%u\",\"ssid\":\"%s\",\"rssi\":%d}",
+             ip[0], ip[1], ip[2], ip[3],
+             wifiConfig.ssid, WiFi.RSSI());
   } else if (WiFi.status() == WL_NO_SSID_AVAIL || WiFi.status() == WL_CONNECT_FAILED) {
     snprintf(buf, sizeof(buf), "{\"status\":\"failed\"}");
   } else {
