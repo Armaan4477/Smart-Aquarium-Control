@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <esp_http_server.h>
 #include <lwip/sockets.h>
 #include <mbedtls/base64.h>
@@ -28,7 +29,7 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.0.2"
+#define FIRMWARE_VERSION "V21.0.3"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -223,13 +224,13 @@ WiFiClientSecure ssl_client;
 SMTPClient smtp(ssl_client);
 
 // Port 80 dynamic lifecycle (disabled while Docker collector is active on port 82)
-static unsigned long bootStartMs = 0;
-static unsigned long lastCollectorSeenMs = 0;
-static bool collectorEverSeen = false;
-static bool dockerConnected = false;
-static bool manualWebUiEnabled = false;
-static unsigned long manualWebUiExpireMs = 0;  // 0 = never auto-expire
-static bool mainWebServerRunning = false;
+static volatile unsigned long bootStartMs = 0;
+static volatile unsigned long lastCollectorSeenMs = 0;
+static volatile bool collectorEverSeen = false;
+static volatile bool dockerConnected = false;
+static volatile bool manualWebUiEnabled = false;
+static volatile unsigned long manualWebUiExpireMs = 0;  // 0 = never
+static volatile bool mainWebServerRunning = false;
 static const unsigned long COLLECTOR_TIMEOUT_MS = 90000UL;  // 3 x 30s ping interval
 
 void startMainWebServer();
@@ -495,7 +496,9 @@ inline void resetWatchdog() {
 
 // --- Thread-Safe Event Flags ---
 void requestWsBroadcast() {
-  wsBroadcastPending = true;
+  if (mainWebServerRunning) {
+    wsBroadcastPending = true;
+  }
 }
 
 void requestOledUpdate() {
@@ -937,6 +940,7 @@ void deactivateRelay(int relayNum, bool manual) {
 
 // --- WebSocket Broadcast (Zero Heap Allocation) ---
 void broadcastRelayStates() {
+  if (!mainWebServerRunning) return;
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     s = sysState;
@@ -4042,7 +4046,9 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
   httpdSend(req, 200, "text/plain", (Update.hasError() || !updateStarted) ? "FAIL" : "OK", HTTPD_RESP_USE_STRLEN, true);
   if (updateStarted && !Update.hasError()) {
     char schedVal[12];
-    if (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) {
+    bool isSched = (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) ||
+                   (httpdGetQueryParam(req, "scheduled", schedVal, sizeof(schedVal)) && strcmp(schedVal, "1") == 0);
+    if (isSched) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         sysState.pendingScheduledUpdate = true;
         xSemaphoreGive(stateMutex);
@@ -4584,6 +4590,10 @@ void setup() {
     startMainWebServer();
   }
 
+  // Re-enable hardware brownout reset after RF calibration so power/EMI glitches
+  // from relay turn-off reboot the ESP32 cleanly instead of locking up indefinitely.
+  SET_PERI_REG_MASK(RTC_CNTL_BROWN_OUT_REG, RTC_CNTL_BROWN_OUT_ENA);
+
   // Pin FreeRTOS tasks to cores cleanly:
   // Core 0: Sensor polling, AP DNS, RTC sync, Email worker
   sensorTaskHandle = xTaskCreateStaticPinnedToCore(
@@ -4647,7 +4657,18 @@ void sensorAndBackgroundLoop(void* parameter) {
       lastFsFlush = millis();
     }
 
-    // WiFi Reconnection Management
+    // WiFi Link Health Check & Escalating Reconnection Management
+    static int wifiFailCount = 0;
+    static unsigned long lastWifiHealthCheck = 0;
+    if (WiFi.status() == WL_CONNECTED && (millis() - lastWifiHealthCheck >= 10000)) {
+      lastWifiHealthCheck = millis();
+      wifi_ap_record_t apInfo;
+      if (esp_wifi_sta_get_ap_info(&apInfo) != ESP_OK || WiFi.localIP()[0] == 0) {
+        storeLogEntry("WiFi link wedged; resetting STA");
+        WiFi.disconnect(false, false);
+      }
+    }
+
     if (WiFi.status() != WL_CONNECTED) {
       pendingApShutdown = false;
       uint16_t curActiveErr = 0, curAckErr = 0;
@@ -4685,12 +4706,33 @@ void sensorAndBackgroundLoop(void* parameter) {
           xSemaphoreGive(stateMutex);
         }
         if (!otaActive && strlen(wifiConfig.ssid) > 0) {
-          WiFi.disconnect();
-          WiFi.begin(wifiConfig.ssid, wifiConfig.password);
+          wifiFailCount++;
+          if (wifiFailCount >= 10 && WiFi.softAPgetStationNum() == 0) {
+            storeLogEntry("WiFi unrecoverable after 10 attempts; rebooting");
+            flushLogsToFs();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            bootCrashCount = 0;
+            ESP.restart();
+          } else if (wifiFailCount % 3 == 0) {
+            // Full radio cycle every 3 failed attempts to recover wedged PHY
+            WiFi.disconnect(true, false);
+            WiFi.mode(WIFI_OFF);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            WiFi.mode(WIFI_AP_STA);
+            WiFi.setSleep(false);
+            const char* curApSsid = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
+            const char* curApPw = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
+            WiFi.softAP(curApSsid, curApPw);
+            WiFi.begin(wifiConfig.ssid, wifiConfig.password);
+          } else {
+            WiFi.disconnect(false, false);
+            WiFi.begin(wifiConfig.ssid, wifiConfig.password);
+          }
         }
         lastWifiConnectAttempt = millis();
       }
     } else {
+      wifiFailCount = 0;
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         if ((sysState.activeErrors & ERR_WIFI) || (sysState.acknowledgedErrors & ERR_WIFI)) {
           sysState.activeErrors &= ~ERR_WIFI;
@@ -4835,7 +4877,9 @@ void mainControlLoop(void* parameter) {
     // Perform WebSocket broadcast safely on Core 1
     if (wsBroadcastPending) {
       wsBroadcastPending = false;
-      broadcastRelayStates();
+      if (mainWebServerRunning) {
+        broadcastRelayStates();
+      }
     }
 
     // Check OLED operating schedule (every 10s)

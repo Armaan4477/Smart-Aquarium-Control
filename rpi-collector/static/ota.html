@@ -176,7 +176,7 @@
                 stopEspProgressPoll();
                 nowBtn.disabled = false;
                 schedBtn.disabled = false;
-                if (xhr.status === 200) {
+                if (xhr.status === 200 && xhr.responseText.trim() === 'OK') {
                     bar.style.width = '100%';
                     bar.textContent = 'Done';
                     if (isScheduled) {
@@ -205,7 +205,7 @@
                 showToast('Network error during upload', 'error');
             });
 
-            xhr.open('POST', '/api/esp32/update' + (isScheduled ? '?scheduled=1' : ''), true);
+            xhr.open('POST', '/api/esp32/update' + (isScheduled ? '?schedule=true' : ''), true);
             xhr.send(fd);
         }
 

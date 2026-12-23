@@ -5,6 +5,7 @@ Runs on port 5050 (configurable in config.py).
 import base64
 import datetime
 import hashlib
+import io
 import logging
 import re
 
@@ -425,6 +426,23 @@ def esp32_ota_progress():
     return jsonify(_ota_progress)
 
 
+class _ProgressBytesIO(io.BytesIO):
+    """BytesIO with __len__ so requests sends Content-Length (not chunked) while streaming progress."""
+    def __init__(self, buf: bytes, on_progress):
+        super().__init__(buf)
+        self._total = len(buf)
+        self._on_progress = on_progress
+
+    def __len__(self):
+        return self._total
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = super().read(size)
+        if chunk:
+            self._on_progress(self.tell(), self._total)
+        return chunk
+
+
 @app.post("/api/esp32/update")
 def esp32_ota_update():
     if "update" not in request.files:
@@ -439,43 +457,34 @@ def esp32_ota_update():
         f"Content-Type: application/octet-stream\r\n\r\n"
     ).encode("utf-8")
     footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
-    total_len = len(header) + len(data) + len(footer)
+    payload = header + data + footer
+    total_len = len(payload)
 
     _ota_progress["active"] = True
     _ota_progress["percent"] = 0
     _ota_progress["sent"] = 0
     _ota_progress["total"] = total_len
 
-    def gen():
-        yield header
-        sent = len(header)
-        chunk_size = 16384
-        for offset in range(0, len(data), chunk_size):
-            chunk = data[offset:offset + chunk_size]
-            yield chunk
-            sent += len(chunk)
-            _ota_progress["sent"] = sent
-            _ota_progress["percent"] = min(99, int((sent * 100) / total_len))
-        yield footer
-        _ota_progress["sent"] = total_len
-        _ota_progress["percent"] = 100
+    def on_prog(sent: int, total: int):
+        _ota_progress["sent"] = sent
+        _ota_progress["percent"] = min(99, int((sent * 100) / total)) if total else 0
 
+    stream = _ProgressBytesIO(payload, on_prog)
     url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/update"
     try:
         resp = requests.post(
             url,
             params=request.args,
-            data=gen(),
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Content-Length": str(total_len),
-            },
+            data=stream,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             timeout=120,
         )
+        _ota_progress["sent"] = total_len
+        _ota_progress["percent"] = 100
         return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "text/plain"))
     except requests.exceptions.RequestException as e:
         log.error("ESP32 OTA error: %s", e)
-        return jsonify({"error": "ESP32 unreachable or timed out"}), 502
+        return jsonify({"error": f"ESP32 OTA failed: {e}"}), 502
     finally:
         _ota_progress["active"] = False
 
