@@ -29,6 +29,11 @@ email_tracking_state = {
     "last_periodic_interval": None,
 }
 
+latest_error_state = {
+    "active_errors": 0,
+    "acknowledged_errors": 0,
+}
+
 # Uptime and ping tracking state
 # uptime_seconds is restored from the persistent DB on module load so that a
 # container restart does NOT reset the counter back to zero.
@@ -136,6 +141,8 @@ def _poll_status():
                     1 if data.get("time_synced")    else 0,
                 ),
             )
+        latest_error_state["active_errors"] = int(data.get("active_errors", 0))
+        latest_error_state["acknowledged_errors"] = int(data.get("acknowledged_errors", 0))
         last_status_poll = {"time": now, "ok": True, "error": None}
         int_log = f"{internal_c:.2f}°C" if internal_c is not None else "Disabled"
         ext_log = f"{external_c:.2f}°C" if external_c is not None else "Disabled"
@@ -167,6 +174,9 @@ def _poll_errors():
 
     # --- Error-transition email logic ---
     current_active_errors = int(data.get("active_errors", 0))
+    current_ack_errors = int(data.get("acknowledged_errors", 0))
+    latest_error_state["active_errors"] = current_active_errors
+    latest_error_state["acknowledged_errors"] = current_ack_errors
     last_errors = email_tracking_state["last_active_errors"]
     
     new_errors = current_active_errors & ~last_errors
@@ -316,7 +326,7 @@ def _health_ping():
                 uptime_state["uptime_pending"] = False
                 log.info("First health ping received — uptime counter active.")
 
-            uptime_state["rpi_uptime_seconds"] += 10
+            uptime_state["rpi_uptime_seconds"] += config.PING_INTERVAL
             uptime_state["failed_ping_count"] = 0
 
             # Persist updated uptime so a future container restart can resume

@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <esp_http_server.h>
 #include <lwip/sockets.h>
 #include <mbedtls/base64.h>
@@ -26,9 +27,10 @@
 #include <Adafruit_SH110X.h>
 #include <Adafruit_NeoPixel.h>
 #include <Update.h>
+#include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.10.1"
+#define FIRMWARE_VERSION "V21.1.2"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -106,10 +108,11 @@ static StackType_t sensorTaskStack[8192];
 static StackType_t controlTaskStack[10240];
 
 // --- Fixed-Buffer Allocator for ArduinoJson v7 (Zero Heap) ---
-template <size_t N>
+template<size_t N>
 class StaticJsonAllocator : public ArduinoJson::Allocator {
- public:
-  StaticJsonAllocator() : offset_(0), lastBlock_(nullptr), lastOffset_(0) {}
+public:
+  StaticJsonAllocator()
+    : offset_(0), lastBlock_(nullptr), lastOffset_(0) {}
 
   void reset() {
     offset_ = 0;
@@ -171,7 +174,7 @@ class StaticJsonAllocator : public ArduinoJson::Allocator {
     return newPtr;
   }
 
- private:
+private:
   alignas(8) uint8_t buf_[N];
   size_t offset_;
   void* lastBlock_;
@@ -220,6 +223,19 @@ httpd_handle_t apiHttpServer = NULL;
 WebSocketsServer webSocket = WebSocketsServer(81);
 WiFiClientSecure ssl_client;
 SMTPClient smtp(ssl_client);
+
+// Port 80 dynamic lifecycle (disabled while Docker collector is active on port 82)
+static volatile unsigned long bootStartMs = 0;
+static volatile unsigned long lastCollectorSeenMs = 0;
+static volatile bool collectorEverSeen = false;
+static volatile bool dockerConnected = false;
+static volatile bool manualWebUiEnabled = false;
+static volatile unsigned long manualWebUiExpireMs = 0;  // 0 = never
+static volatile bool mainWebServerRunning = false;
+static const unsigned long COLLECTOR_TIMEOUT_MS = 90000UL;  // 3 x 30s ping interval
+
+void startMainWebServer();
+void stopMainWebServer();
 
 // Shared static buffer for reading large HTTP bodies (e.g. /api/restore) without heap Strings
 static char httpBodyBuf[8192];
@@ -481,7 +497,9 @@ inline void resetWatchdog() {
 
 // --- Thread-Safe Event Flags ---
 void requestWsBroadcast() {
-  wsBroadcastPending = true;
+  if (mainWebServerRunning) {
+    wsBroadcastPending = true;
+  }
 }
 
 void requestOledUpdate() {
@@ -923,6 +941,7 @@ void deactivateRelay(int relayNum, bool manual) {
 
 // --- WebSocket Broadcast (Zero Heap Allocation) ---
 void broadcastRelayStates() {
+  if (!mainWebServerRunning) return;
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     s = sysState;
@@ -1089,6 +1108,42 @@ inline uint8_t oledContrastForPercent(uint8_t pct) {
   return (uint8_t)((clamped * 255) / 100);
 }
 
+inline uint8_t resolveOledLayout(uint8_t sensorMode, bool intEn, bool extEn) {
+  if (sensorMode == 1) return 1;
+  if (sensorMode == 2) return 2;
+  if (sensorMode == 0 && (intEn != extEn)) return intEn ? 1 : 2;
+  return 3;
+}
+
+inline void computeOledSlotRender(bool enabled, float temp, bool activeErr, bool ackErr, bool blinkState,
+                                  uint8_t* modeOut, bool* blinkOut, char* tempStrOut) {
+  if (!enabled) {
+    *modeOut = 0;  // OFF
+    *blinkOut = false;
+    tempStrOut[0] = '\0';
+  } else if (activeErr) {
+    *modeOut = 1;  // E / ERR
+    *blinkOut = blinkState;
+    tempStrOut[0] = '\0';
+  } else if (ackErr) {
+    *modeOut = 2;  // --
+    *blinkOut = false;
+    tempStrOut[0] = '\0';
+  } else {
+    *modeOut = 3;  // 1-decimal formatted temperature
+    *blinkOut = false;
+    dtostrf(temp, 4, 1, tempStrOut);
+  }
+}
+
+inline bool oledSlotRenderChanged(uint8_t modeA, bool blinkA, const char* strA,
+                                  uint8_t modeB, bool blinkB, const char* strB) {
+  if (modeA != modeB) return true;
+  if (modeA == 1) return blinkA != blinkB;
+  if (modeA == 3) return strcmp(strA, strB) != 0;
+  return false;
+}
+
 void updateOLED(bool forceRedraw) {
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1098,92 +1153,151 @@ void updateOLED(bool forceRedraw) {
     return;
   }
 
-  static float lastRenderedWater = -999.0f;
-  static float lastRenderedExt = -999.0f;
-  static bool lastRenderedIntEn = true;
-  static bool lastRenderedExtEn = true;
-  static uint8_t lastRenderedSensorMode = 0xFF;
-  static uint8_t lastRenderedBrightness = 0xFF;
-  static uint16_t lastRenderedActiveErr = 0xFFFF;
-  static uint16_t lastRenderedAckErr = 0xFFFF;
   static bool lastRenderedOledState = false;
-  static bool lastRenderedBlink = false;
+  static bool lastRenderedOta = false;
+  static uint8_t lastRenderedBrightness = 0xFF;
+  static uint8_t lastRenderedLayout = 0xFF;
+  static uint8_t lastWaterMode = 0xFF;
+  static bool lastWaterBlink = false;
+  static char lastWaterStr[16] = "";
+  static uint8_t lastExtMode = 0xFF;
+  static bool lastExtBlink = false;
+  static char lastExtStr[16] = "";
 
-  bool intEn = sensorCalibration.internalEnabled;
-  bool extEn = sensorCalibration.externalEnabled;
-  uint8_t sensorMode = displaySchedule.sensorDisplayMode;
-  uint8_t brightness = displaySchedule.brightness;
-
-  bool stateChanged = forceRedraw || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (sensorMode != lastRenderedSensorMode) || (brightness != lastRenderedBrightness) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
-
-  if (!stateChanged) return;
-
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
-
-  if (forceRedraw || brightness != lastRenderedBrightness) {
-    display.setContrast(oledContrastForPercent(brightness));
-    lastRenderedBrightness = brightness;
+  // Case 1: OLED physically OFF — clear once on transition (or forceRedraw), then avoid all I2C pushes
+  if (!s.oledPhysicalState) {
+    if (!forceRedraw && !lastRenderedOledState) {
+      return;
+    }
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    display.clearDisplay();
+    display.display();
+    xSemaphoreGive(i2cMutex);
+    lastRenderedOledState = false;
+    lastRenderedOta = false;
+    return;
   }
 
-  if (!s.oledPhysicalState) {
-    if (lastRenderedOledState) {
+  uint8_t brightness = displaySchedule.brightness;
+  bool contrastChanged = forceRedraw || (brightness != lastRenderedBrightness);
+
+  // Case 2: OTA active — draw screen once on entry/contrast change, ignore sensor and blink ticks
+  if (s.otaInProgress) {
+    bool otaPixelsChanged = forceRedraw || !lastRenderedOledState || !lastRenderedOta;
+    if (!contrastChanged && !otaPixelsChanged) {
+      return;
+    }
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    if (contrastChanged) {
+      display.setContrast(oledContrastForPercent(brightness));
+      lastRenderedBrightness = brightness;
+    }
+    if (otaPixelsChanged) {
       display.clearDisplay();
+      display.setTextSize(2);
+      display.setTextColor(SH110X_WHITE);
+      display.setCursor(4, 14);
+      display.print("OTA UPDATE");
+      display.setTextSize(1);
+      display.setCursor(22, 42);
+      display.print("IN PROGRESS...");
       display.display();
-      lastRenderedOledState = false;
+      lastRenderedOta = true;
+      lastRenderedOledState = true;
     }
     xSemaphoreGive(i2cMutex);
     return;
   }
 
-  display.clearDisplay();
+  // Case 3: Normal view — push frame only when visible layout or rendered slot output actually changes
+  bool intEn = sensorCalibration.internalEnabled;
+  bool extEn = sensorCalibration.externalEnabled;
+  uint8_t effectiveLayout = resolveOledLayout(displaySchedule.sensorDisplayMode, intEn, extEn);
+  bool showWater = (effectiveLayout == 1 || effectiveLayout == 3);
+  bool showExt = (effectiveLayout == 2 || effectiveLayout == 3);
 
-  // Resolve effective layout: 1=Water single, 2=Ambient single, 3=50/50 split
-  uint8_t effectiveLayout = 3;
-  if (sensorMode == 1) {
-    effectiveLayout = 1;
-  } else if (sensorMode == 2) {
-    effectiveLayout = 2;
-  } else if (sensorMode == 0 && (intEn != extEn)) {
-    effectiveLayout = intEn ? 1 : 2;
+  uint8_t waterMode = 0;
+  bool waterBlink = false;
+  char waterStr[16] = "";
+  if (showWater) {
+    computeOledSlotRender(intEn, s.waterTemp,
+                          (s.activeErrors & ERR_TEMP_INT) != 0,
+                          (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                          s.oledBlinkState,
+                          &waterMode, &waterBlink, waterStr);
   }
 
-  if (effectiveLayout == 1) {
-    drawOledSingleSensor("WATER", intEn, s.waterTemp,
+  uint8_t extMode = 0;
+  bool extBlink = false;
+  char extStr[16] = "";
+  if (showExt) {
+    computeOledSlotRender(extEn, s.externalTemp,
+                          (s.activeErrors & ERR_TEMP_EXT) != 0,
+                          (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                          s.oledBlinkState,
+                          &extMode, &extBlink, extStr);
+  }
+
+  bool pixelsChanged = forceRedraw || !lastRenderedOledState || lastRenderedOta || (effectiveLayout != lastRenderedLayout);
+  if (!pixelsChanged && showWater) {
+    pixelsChanged = oledSlotRenderChanged(waterMode, waterBlink, waterStr, lastWaterMode, lastWaterBlink, lastWaterStr);
+  }
+  if (!pixelsChanged && showExt) {
+    pixelsChanged = oledSlotRenderChanged(extMode, extBlink, extStr, lastExtMode, lastExtBlink, lastExtStr);
+  }
+
+  if (!contrastChanged && !pixelsChanged) {
+    return;
+  }
+
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+  if (contrastChanged) {
+    display.setContrast(oledContrastForPercent(brightness));
+    lastRenderedBrightness = brightness;
+  }
+
+  if (pixelsChanged) {
+    display.clearDisplay();
+    if (effectiveLayout == 1) {
+      drawOledSingleSensor("WATER", intEn, s.waterTemp,
+                           (s.activeErrors & ERR_TEMP_INT) != 0,
+                           (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                           s.oledBlinkState);
+    } else if (effectiveLayout == 2) {
+      drawOledSingleSensor("AMBIENT", extEn, s.externalTemp,
+                           (s.activeErrors & ERR_TEMP_EXT) != 0,
+                           (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                           s.oledBlinkState);
+    } else {
+      display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
+      display.drawFastHLine(0, 10, 63, SH110X_WHITE);
+      display.drawFastHLine(65, 10, 63, SH110X_WHITE);
+
+      drawOledHalfSensor(0, "WATER", 12, intEn, s.waterTemp,
                          (s.activeErrors & ERR_TEMP_INT) != 0,
                          (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
                          s.oledBlinkState);
-  } else if (effectiveLayout == 2) {
-    drawOledSingleSensor("AMBIENT", extEn, s.externalTemp,
+      drawOledHalfSensor(65, "AMBIENT", 74, extEn, s.externalTemp,
                          (s.activeErrors & ERR_TEMP_EXT) != 0,
                          (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
                          s.oledBlinkState);
-  } else {
-    display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
-    display.drawFastHLine(0, 10, 63, SH110X_WHITE);
-    display.drawFastHLine(65, 10, 63, SH110X_WHITE);
+    }
 
-    drawOledHalfSensor(0, "WATER", 12, intEn, s.waterTemp,
-                       (s.activeErrors & ERR_TEMP_INT) != 0,
-                       (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
-                       s.oledBlinkState);
-    drawOledHalfSensor(65, "AMBIENT", 74, extEn, s.externalTemp,
-                       (s.activeErrors & ERR_TEMP_EXT) != 0,
-                       (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
-                       s.oledBlinkState);
+    display.display();
+
+    lastRenderedOledState = true;
+    lastRenderedOta = false;
+    lastRenderedLayout = effectiveLayout;
+    lastWaterMode = waterMode;
+    lastWaterBlink = waterBlink;
+    strcpy(lastWaterStr, waterStr);
+    lastExtMode = extMode;
+    lastExtBlink = extBlink;
+    strcpy(lastExtStr, extStr);
   }
 
-  display.display();
   xSemaphoreGive(i2cMutex);
-
-  lastRenderedWater = s.waterTemp;
-  lastRenderedExt = s.externalTemp;
-  lastRenderedIntEn = intEn;
-  lastRenderedExtEn = extEn;
-  lastRenderedSensorMode = sensorMode;
-  lastRenderedActiveErr = s.activeErrors;
-  lastRenderedAckErr = s.acknowledgedErrors;
-  lastRenderedOledState = s.oledPhysicalState;
-  lastRenderedBlink = s.oledBlinkState;
 }
 
 void applyOledSchedule() {
@@ -2103,6 +2217,10 @@ void sendEmailWithLogs(const char* trigger) {
 
 // --- Zero-Heap Authentication Helper ---
 bool checkAuthentication(httpd_req_t* req) {
+  // Port 82 (Collector API) is dedicated to the Docker collector; auth is handled there
+  if (apiHttpServer != NULL && req->handle == apiHttpServer) {
+    return true;
+  }
   int sockfd = httpd_req_to_sockfd(req);
   uint8_t ip[4] = { 0, 0, 0, 0 };
   struct sockaddr_storage addr;
@@ -2142,13 +2260,13 @@ bool checkAuthentication(httpd_req_t* req) {
   }
 
   char authHdr[144];
-  if (httpd_req_get_hdr_value_str(req, "Authorization", authHdr, sizeof(authHdr)) == ESP_OK &&
-      strncmp(authHdr, "Basic ", 6) == 0) {
+  if (httpd_req_get_hdr_value_str(req, "Authorization", authHdr, sizeof(authHdr)) == ESP_OK && strncmp(authHdr, "Basic ", 6) == 0) {
     unsigned char decoded[96];
     size_t decodedLen = 0;
     const char* b64 = authHdr + 6;
     if (mbedtls_base64_decode(decoded, sizeof(decoded) - 1, &decodedLen,
-                              (const unsigned char*)b64, strlen(b64)) == 0) {
+                              (const unsigned char*)b64, strlen(b64))
+        == 0) {
       decoded[decodedLen] = '\0';
       char expected[72];
       snprintf(expected, sizeof(expected), "%s:%s", authConfig.username, authConfig.password);
@@ -2829,8 +2947,7 @@ esp_err_t handleEditSchedule(httpd_req_t* req) {
     JsonDocument doc(&jsonAlloc);
     DeserializationError error = deserializeJson(doc, body);
     if (!error) {
-      if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") ||
-          doc["id"].isNull() || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
+      if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") || doc["id"].isNull() || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
         return httpdSend(req, 400, "application/json", "{\"error\":\"Missing fields\"}");
       }
 
@@ -3019,6 +3136,7 @@ esp_err_t handleClearError(httpd_req_t* req) {
 }
 
 esp_err_t handleApiClearError(httpd_req_t* req) {
+  markCollectorSeen();
   char body[256];
   if (httpdReadBody(req, body, sizeof(body))) {
     StaticJsonAllocator<512> jsonAlloc;
@@ -3712,10 +3830,13 @@ esp_err_t handleSaveWifiConfig(httpd_req_t* req) {
 
 esp_err_t handleGetWifiStatus(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
-  char buf[96];
+  char buf[192];
   if (WiFi.status() == WL_CONNECTED) {
     IPAddress ip = WiFi.localIP();
-    snprintf(buf, sizeof(buf), "{\"status\":\"connected\",\"ip\":\"%u.%u.%u.%u\"}", ip[0], ip[1], ip[2], ip[3]);
+    snprintf(buf, sizeof(buf),
+             "{\"status\":\"connected\",\"ip\":\"%u.%u.%u.%u\",\"ssid\":\"%s\",\"rssi\":%d}",
+             ip[0], ip[1], ip[2], ip[3],
+             wifiConfig.ssid, WiFi.RSSI());
   } else if (WiFi.status() == WL_NO_SSID_AVAIL || WiFi.status() == WL_CONNECT_FAILED) {
     snprintf(buf, sizeof(buf), "{\"status\":\"failed\"}");
   } else {
@@ -3827,8 +3948,12 @@ esp_err_t handleOtaStatus(httpd_req_t* req) {
     pending = sysState.pendingScheduledUpdate;
     xSemaphoreGive(stateMutex);
   }
-  char buf[64];
-  snprintf(buf, sizeof(buf), "{\"pendingUpdate\":%s}", pending ? "true" : "false");
+  char buf[160];
+  snprintf(buf, sizeof(buf),
+           "{\"version\":\"%s\",\"date\":\"%s\",\"canRollback\":%s,\"pendingUpdate\":%s}",
+           FIRMWARE_VERSION, FIRMWARE_DATE,
+           Update.canRollBack() ? "true" : "false",
+           pending ? "true" : "false");
   return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
@@ -3853,6 +3978,29 @@ esp_err_t handleRollback(httpd_req_t* req) {
     httpdSend(req, 400, "text/plain", "No previous firmware available to rollback");
   }
   return ESP_OK;
+}
+
+esp_err_t handleCancelScheduledOta(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  bool pending = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    pending = sysState.pendingScheduledUpdate;
+    xSemaphoreGive(stateMutex);
+  }
+  if (!pending) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"No scheduled update pending\"}");
+  }
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  if (running == NULL || esp_ota_set_boot_partition(running) != ESP_OK) {
+    storeLogEntry("Failed to cancel scheduled firmware update");
+    return httpdSend(req, 500, "application/json", "{\"error\":\"Failed to restore running boot partition\"}");
+  }
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    sysState.pendingScheduledUpdate = false;
+    xSemaphoreGive(stateMutex);
+  }
+  storeLogEntry("Scheduled firmware update cancelled");
+  return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}", HTTPD_RESP_USE_STRLEN, true);
 }
 
 esp_err_t handleReboot(httpd_req_t* req) {
@@ -3904,6 +4052,7 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
     sysState.otaInProgress = true;
     xSemaphoreGive(stateMutex);
   }
+  requestOledUpdate();
 
   char buf[1024 + 96];
   size_t tailLen = 0;
@@ -4016,11 +4165,13 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
     sysState.otaInProgress = false;
     xSemaphoreGive(stateMutex);
   }
+  requestOledUpdate();
 
   httpdSend(req, 200, "text/plain", (Update.hasError() || !updateStarted) ? "FAIL" : "OK", HTTPD_RESP_USE_STRLEN, true);
   if (updateStarted && !Update.hasError()) {
     char schedVal[12];
-    if (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) {
+    bool isSched = (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) || (httpdGetQueryParam(req, "scheduled", schedVal, sizeof(schedVal)) && strcmp(schedVal, "1") == 0);
+    if (isSched) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         sysState.pendingScheduledUpdate = true;
         xSemaphoreGive(stateMutex);
@@ -4036,11 +4187,18 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
   return ESP_OK;
 }
 
+static inline void markCollectorSeen() {
+  lastCollectorSeenMs = millis();
+  collectorEverSeen = true;
+  dockerConnected = true;
+}
+
 // --- Collector API Handlers (Port 82) ---
 esp_err_t handleApiPing(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
     return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
+  markCollectorSeen();
   return httpdSend(req, 200, "application/json", "{\"status\":\"ok\"}", HTTPD_RESP_USE_STRLEN, true);
 }
 
@@ -4048,6 +4206,7 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
     return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
+  markCollectorSeen();
 
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -4065,14 +4224,23 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
              t.tm_hour, t.tm_min, t.tm_sec);
   }
 
-  char json[416];
+  unsigned long remSec = 0;
+  if (manualWebUiEnabled && manualWebUiExpireMs != 0) {
+    long diff = (long)(manualWebUiExpireMs - millis());
+    if (diff > 0) remSec = (unsigned long)(diff / 1000UL);
+  }
+
+  char json[512];
   snprintf(json, sizeof(json),
            "{\"internal_c\":%.2f,\"external_c\":%.2f,"
            "\"internal_enabled\":%s,\"external_enabled\":%s,"
            "\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
            "\"override1\":%s,\"override2\":%s,"
            "\"active_errors\":%u,\"acknowledged_errors\":%u,"
-           "\"time_synced\":%s,\"timestamp\":%s}",
+           "\"time_synced\":%s,\"timestamp\":%s,"
+           "\"webui_active\":%s,\"webui_manual\":%s,"
+           "\"webui_remaining_sec\":%lu,\"docker_connected\":%s,"
+           "\"free_heap\":%lu}",
            s.waterTemp, s.externalTemp,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false",
@@ -4083,7 +4251,12 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
            s.overrideRelay2 ? "true" : "false",
            s.activeErrors, s.acknowledgedErrors,
            s.validTimeSync ? "true" : "false",
-           tsBuf);
+           tsBuf,
+           mainWebServerRunning ? "true" : "false",
+           manualWebUiEnabled ? "true" : "false",
+           remSec,
+           dockerConnected ? "true" : "false",
+           (unsigned long)ESP.getFreeHeap());
 
   return httpdSend(req, 200, "application/json", json, HTTPD_RESP_USE_STRLEN, true);
 }
@@ -4092,8 +4265,209 @@ esp_err_t handleApiLogs(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
     return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
+  markCollectorSeen();
   streamLogsJson(req);
   return ESP_OK;
+}
+
+esp_err_t handleApiWebUiOverride(httpd_req_t* req) {
+  if (!dockerConfig.enabled) {
+    return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
+  }
+  markCollectorSeen();
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
+  }
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  if (deserializeJson(doc, body)) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
+  }
+
+  bool enable = doc["enabled"] | false;
+  int durationMin = doc["durationMinutes"] | 0;
+
+  if (enable) {
+    manualWebUiEnabled = true;
+    manualWebUiExpireMs = (durationMin > 0) ? (millis() + (unsigned long)durationMin * 60000UL) : 0;
+    if (!mainWebServerRunning) startMainWebServer();
+    char logBuf[64];
+    if (durationMin > 0) {
+      snprintf(logBuf, sizeof(logBuf), "Port 80 WebUI enabled for %d min", durationMin);
+    } else {
+      snprintf(logBuf, sizeof(logBuf), "Port 80 WebUI enabled (no timeout)");
+    }
+    storeLogEntry(logBuf);
+  } else {
+    manualWebUiEnabled = false;
+    manualWebUiExpireMs = 0;
+    bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+    if (dockerConnected && !apActive && WiFi.status() == WL_CONNECTED && mainWebServerRunning) {
+      stopMainWebServer();
+    }
+    storeLogEntry("Port 80 WebUI override disabled");
+  }
+
+  unsigned long remSec = 0;
+  if (manualWebUiEnabled && manualWebUiExpireMs != 0) {
+    long diff = (long)(manualWebUiExpireMs - millis());
+    if (diff > 0) remSec = (unsigned long)(diff / 1000UL);
+  }
+  char resp[160];
+  snprintf(resp, sizeof(resp),
+           "{\"status\":\"success\",\"webui_active\":%s,\"webui_manual\":%s,\"webui_remaining_sec\":%lu}",
+           mainWebServerRunning ? "true" : "false",
+           manualWebUiEnabled ? "true" : "false",
+           remSec);
+  return httpdSend(req, 200, "application/json", resp, HTTPD_RESP_USE_STRLEN, true);
+}
+
+// Start/Stop Port 80 + WebSocket Server dynamically
+void startMainWebServer() {
+  if (mainWebServerRunning) return;
+
+  httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
+  httpConfig.server_port = 80;
+  httpConfig.ctrl_port = 32768;
+  httpConfig.max_uri_handlers = 80;
+  httpConfig.max_open_sockets = 7;
+  httpConfig.lru_purge_enable = true;
+  httpConfig.stack_size = 8192;
+  httpConfig.core_id = 1;
+
+  if (httpd_start(&httpServer, &httpConfig) == ESP_OK) {
+    static const httpd_uri_t routes[] = {
+      { "/", HTTP_GET, handleRoot, NULL },
+      { "/setup", HTTP_GET, handleSetupPage, NULL },
+      { "/favicon.png", HTTP_GET, handleFavicon, NULL },
+      { "/logs", HTTP_GET, handleLogsPage, NULL },
+      { "/logs/data", HTTP_GET, handleGetLogs, NULL },
+      { "/devicesettings", HTTP_GET, handleDeviceSettingsPage, NULL },
+      { "/tempcontrol", HTTP_GET, handleTempCtrlPage, NULL },
+      { "/tempschedules", HTTP_GET, handleTempSchedulesPage, NULL },
+      { "/mainSchedules", HTTP_GET, handleSchedulesPage, NULL },
+      { "/relay/1", HTTP_GET, handleRelay1, NULL },
+      { "/relay/1", HTTP_POST, handleRelay1, NULL },
+      { "/relay/2", HTTP_GET, handleRelay2, NULL },
+      { "/relay/2", HTTP_POST, handleRelay2, NULL },
+      { "/relay/3", HTTP_GET, handleRelay3, NULL },
+      { "/relay/3", HTTP_POST, handleRelay3, NULL },
+      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
+      { "/backuprestore", HTTP_GET, handleBackupRestorePage, NULL },
+      { "/api/backup", HTTP_GET, handleBackup, NULL },
+      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
+      { "/api/restore", HTTP_POST, handleRestore, NULL },
+      { "/time", HTTP_GET, handleTime, NULL },
+      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
+      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
+      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
+      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
+      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
+      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
+      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
+      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
+      { "/error/clear", HTTP_POST, handleClearError, NULL },
+      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
+      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
+      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
+      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
+      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
+      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
+      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
+      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
+      { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
+      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
+      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
+      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
+      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
+      { "/auto_reboot", HTTP_GET, handleAutoRebootConfigPage, NULL },
+      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
+      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
+      { "/dockerConfig", HTTP_GET, handleDockerConfigPage, NULL },
+      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
+      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
+      { "/theme.js", HTTP_GET, handleThemeJS, NULL },
+      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
+      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
+      { "/authconfig", HTTP_GET, handleAuthConfigPage, NULL },
+      { "/api/authConfig", HTTP_GET, handleGetAuthConfig, NULL },
+      { "/api/authConfig", HTTP_POST, handleSaveAuthConfig, NULL },
+      { "/api/ipAllowlist", HTTP_GET, handleGetIpAllowlist, NULL },
+      { "/api/ipAllowlist", HTTP_POST, handleSaveIpAllowlist, NULL },
+      { "/wifiConfig", HTTP_GET, handleWifiConfigPage, NULL },
+      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
+      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
+      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
+      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
+      { "/ntp_settings", HTTP_GET, handleNtpSettingsPage, NULL },
+      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
+      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
+      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
+      { "/ota", HTTP_GET, handleOtaPage, NULL },
+      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/ota_cancel", HTTP_POST, handleCancelScheduledOta, NULL },
+      { "/api/rollback", HTTP_POST, handleRollback, NULL },
+      { "/api/reboot", HTTP_POST, handleReboot, NULL },
+      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
+      { "/update", HTTP_POST, handleOtaUpload, NULL }
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+      httpd_register_uri_handler(httpServer, &routes[i]);
+    }
+    webSocket.begin();
+    webSocket.onEvent(webSocketEvent);
+    mainWebServerRunning = true;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Port 80 WebUI started (Free heap: %lu B)", (unsigned long)ESP.getFreeHeap());
+    storeLogEntry(msg);
+  }
+}
+
+void stopMainWebServer() {
+  if (!mainWebServerRunning) return;
+  webSocket.disconnect();
+  webSocket.close();
+  if (httpServer != NULL) {
+    httpd_stop(httpServer);
+    httpServer = NULL;
+  }
+  mainWebServerRunning = false;
+  char msg[112];
+  snprintf(msg, sizeof(msg), "Port 80 WebUI stopped (Free heap: %lu B, Max alloc: %lu B)",
+           (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+  storeLogEntry(msg);
+}
+
+void updateMainWebServerLifecycle() {
+  // Always keep Port 80 up when Docker integration is disabled, AP is active, or Wi-Fi is disconnected
+  bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+  if (!dockerConfig.enabled || apActive || WiFi.status() != WL_CONNECTED) {
+    if (!mainWebServerRunning) startMainWebServer();
+    return;
+  }
+
+  // Expire timed manual override if configured
+  if (manualWebUiEnabled && manualWebUiExpireMs != 0 && (long)(millis() - manualWebUiExpireMs) >= 0) {
+    manualWebUiEnabled = false;
+    manualWebUiExpireMs = 0;
+    storeLogEntry("Manual Port 80 WebUI override expired");
+  }
+
+  bool graceElapsed = (millis() - bootStartMs >= COLLECTOR_TIMEOUT_MS);
+  if (collectorEverSeen) {
+    dockerConnected = ((millis() - lastCollectorSeenMs) < COLLECTOR_TIMEOUT_MS);
+  } else {
+    dockerConnected = false;
+  }
+
+  bool shouldRunPort80 = manualWebUiEnabled || (collectorEverSeen ? !dockerConnected : graceElapsed);
+  if (shouldRunPort80 && !mainWebServerRunning) {
+    startMainWebServer();
+  } else if (!shouldRunPort80 && mainWebServerRunning) {
+    stopMainWebServer();
+  }
 }
 
 // --- Setup ---
@@ -4258,105 +4632,16 @@ void setup() {
     }
   }
 
-  // Start ESP-IDF esp_http_server (Port 80) — zero-heap request body handling
-  httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
-  httpConfig.server_port = 80;
-  httpConfig.ctrl_port = 32768;
-  httpConfig.max_uri_handlers = 76;
-  httpConfig.max_open_sockets = 7;
-  httpConfig.lru_purge_enable = true;
-  httpConfig.stack_size = 8192;
-  httpConfig.core_id = 1;
+  bootStartMs = millis();
 
-  if (httpd_start(&httpServer, &httpConfig) == ESP_OK) {
-    static const httpd_uri_t routes[] = {
-      { "/", HTTP_GET, handleRoot, NULL },
-      { "/setup", HTTP_GET, handleSetupPage, NULL },
-      { "/favicon.png", HTTP_GET, handleFavicon, NULL },
-      { "/logs", HTTP_GET, handleLogsPage, NULL },
-      { "/logs/data", HTTP_GET, handleGetLogs, NULL },
-      { "/devicesettings", HTTP_GET, handleDeviceSettingsPage, NULL },
-      { "/tempcontrol", HTTP_GET, handleTempCtrlPage, NULL },
-      { "/tempschedules", HTTP_GET, handleTempSchedulesPage, NULL },
-      { "/mainSchedules", HTTP_GET, handleSchedulesPage, NULL },
-      { "/relay/1", HTTP_GET, handleRelay1, NULL },
-      { "/relay/1", HTTP_POST, handleRelay1, NULL },
-      { "/relay/2", HTTP_GET, handleRelay2, NULL },
-      { "/relay/2", HTTP_POST, handleRelay2, NULL },
-      { "/relay/3", HTTP_GET, handleRelay3, NULL },
-      { "/relay/3", HTTP_POST, handleRelay3, NULL },
-      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
-      { "/backuprestore", HTTP_GET, handleBackupRestorePage, NULL },
-      { "/api/backup", HTTP_GET, handleBackup, NULL },
-      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
-      { "/api/restore", HTTP_POST, handleRestore, NULL },
-      { "/time", HTTP_GET, handleTime, NULL },
-      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
-      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
-      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
-      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
-      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
-      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
-      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
-      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
-      { "/error/clear", HTTP_POST, handleClearError, NULL },
-      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
-      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
-      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
-      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
-      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
-      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
-      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
-      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
-      { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
-      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
-      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
-      { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
-      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
-      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
-      { "/auto_reboot", HTTP_GET, handleAutoRebootConfigPage, NULL },
-      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
-      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
-      { "/dockerConfig", HTTP_GET, handleDockerConfigPage, NULL },
-      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
-      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
-      { "/theme.js", HTTP_GET, handleThemeJS, NULL },
-      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
-      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
-      { "/authconfig", HTTP_GET, handleAuthConfigPage, NULL },
-      { "/api/authConfig", HTTP_GET, handleGetAuthConfig, NULL },
-      { "/api/authConfig", HTTP_POST, handleSaveAuthConfig, NULL },
-      { "/api/ipAllowlist", HTTP_GET, handleGetIpAllowlist, NULL },
-      { "/api/ipAllowlist", HTTP_POST, handleSaveIpAllowlist, NULL },
-      { "/wifiConfig", HTTP_GET, handleWifiConfigPage, NULL },
-      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
-      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
-      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
-      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
-      { "/ntp_settings", HTTP_GET, handleNtpSettingsPage, NULL },
-      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
-      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
-      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
-      { "/ota", HTTP_GET, handleOtaPage, NULL },
-      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
-      { "/api/rollback", HTTP_POST, handleRollback, NULL },
-      { "/api/reboot", HTTP_POST, handleReboot, NULL },
-      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
-      { "/update", HTTP_POST, handleOtaUpload, NULL }
-    };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-      httpd_register_uri_handler(httpServer, &routes[i]);
-    }
-  }
-
-  // Collector API server (Port 82)
+  // Collector API server (Port 82) — always active with full JSON/control API
   httpd_config_t apiConfig = HTTPD_DEFAULT_CONFIG();
   apiConfig.server_port = 82;
   apiConfig.ctrl_port = 32769;
-  apiConfig.max_uri_handlers = 8;
-  apiConfig.max_open_sockets = 4;
+  apiConfig.max_uri_handlers = 64;
+  apiConfig.max_open_sockets = 6;
   apiConfig.lru_purge_enable = true;
-  apiConfig.stack_size = 6144;
+  apiConfig.stack_size = 8192;
   apiConfig.core_id = 1;
 
   if (httpd_start(&apiHttpServer, &apiConfig) == ESP_OK) {
@@ -4364,16 +4649,75 @@ void setup() {
       { "/api/status", HTTP_GET, handleApiStatus, NULL },
       { "/api/logs", HTTP_GET, handleApiLogs, NULL },
       { "/api/ping", HTTP_GET, handleApiPing, NULL },
-      { "/api/errors/clear", HTTP_POST, handleApiClearError, NULL }
+      { "/api/errors/clear", HTTP_POST, handleApiClearError, NULL },
+      { "/api/webui/override", HTTP_POST, handleApiWebUiOverride, NULL },
+      { "/relay/1", HTTP_GET, handleRelay1, NULL },
+      { "/relay/1", HTTP_POST, handleRelay1, NULL },
+      { "/relay/2", HTTP_GET, handleRelay2, NULL },
+      { "/relay/2", HTTP_POST, handleRelay2, NULL },
+      { "/relay/3", HTTP_GET, handleRelay3, NULL },
+      { "/relay/3", HTTP_POST, handleRelay3, NULL },
+      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
+      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
+      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
+      { "/error/clear", HTTP_POST, handleClearError, NULL },
+      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
+      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
+      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
+      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
+      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
+      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
+      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
+      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
+      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
+      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
+      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
+      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
+      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
+      { "/time", HTTP_GET, handleTime, NULL },
+      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
+      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
+      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
+      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
+      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
+      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
+      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
+      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
+      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
+      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
+      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
+      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
+      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
+      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
+      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
+      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
+      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
+      { "/api/backup", HTTP_GET, handleBackup, NULL },
+      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
+      { "/api/restore", HTTP_POST, handleRestore, NULL },
+      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/ota_cancel", HTTP_POST, handleCancelScheduledOta, NULL },
+      { "/api/rollback", HTTP_POST, handleRollback, NULL },
+      { "/api/reboot", HTTP_POST, handleReboot, NULL },
+      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
+      { "/update", HTTP_POST, handleOtaUpload, NULL }
     };
     for (size_t i = 0; i < sizeof(apiRoutes) / sizeof(apiRoutes[0]); i++) {
       httpd_register_uri_handler(apiHttpServer, &apiRoutes[i]);
     }
   }
 
-  // WebSockets server
-  webSocket.begin();
-  webSocket.onEvent(webSocketEvent);
+  // Start Port 80 immediately if Docker integration is disabled, AP is active, or Wi-Fi is disconnected;
+  // otherwise wait up to 90s (3 x 30s ping) for the Docker collector before starting Port 80.
+  bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+  if (!dockerConfig.enabled || apActive || WiFi.status() != WL_CONNECTED) {
+    startMainWebServer();
+  }
+
+  // Re-enable hardware brownout reset after RF calibration so power/EMI glitches
+  // from relay turn-off reboot the ESP32 cleanly instead of locking up indefinitely.
+  SET_PERI_REG_MASK(RTC_CNTL_BROWN_OUT_REG, RTC_CNTL_BROWN_OUT_ENA);
 
   // Pin FreeRTOS tasks to cores cleanly:
   // Core 0: Sensor polling, AP DNS, RTC sync, Email worker
@@ -4438,7 +4782,18 @@ void sensorAndBackgroundLoop(void* parameter) {
       lastFsFlush = millis();
     }
 
-    // WiFi Reconnection Management
+    // WiFi Link Health Check & Escalating Reconnection Management
+    static int wifiFailCount = 0;
+    static unsigned long lastWifiHealthCheck = 0;
+    if (WiFi.status() == WL_CONNECTED && (millis() - lastWifiHealthCheck >= 10000)) {
+      lastWifiHealthCheck = millis();
+      wifi_ap_record_t apInfo;
+      if (esp_wifi_sta_get_ap_info(&apInfo) != ESP_OK || WiFi.localIP()[0] == 0) {
+        storeLogEntry("WiFi link wedged; resetting STA");
+        WiFi.disconnect(false, false);
+      }
+    }
+
     if (WiFi.status() != WL_CONNECTED) {
       pendingApShutdown = false;
       uint16_t curActiveErr = 0, curAckErr = 0;
@@ -4476,12 +4831,33 @@ void sensorAndBackgroundLoop(void* parameter) {
           xSemaphoreGive(stateMutex);
         }
         if (!otaActive && strlen(wifiConfig.ssid) > 0) {
-          WiFi.disconnect();
-          WiFi.begin(wifiConfig.ssid, wifiConfig.password);
+          wifiFailCount++;
+          if (wifiFailCount >= 10 && WiFi.softAPgetStationNum() == 0) {
+            storeLogEntry("WiFi unrecoverable after 10 attempts; rebooting");
+            flushLogsToFs();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            bootCrashCount = 0;
+            ESP.restart();
+          } else if (wifiFailCount % 3 == 0) {
+            // Full radio cycle every 3 failed attempts to recover wedged PHY
+            WiFi.disconnect(true, false);
+            WiFi.mode(WIFI_OFF);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            WiFi.mode(WIFI_AP_STA);
+            WiFi.setSleep(false);
+            const char* curApSsid = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
+            const char* curApPw = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
+            WiFi.softAP(curApSsid, curApPw);
+            WiFi.begin(wifiConfig.ssid, wifiConfig.password);
+          } else {
+            WiFi.disconnect(false, false);
+            WiFi.begin(wifiConfig.ssid, wifiConfig.password);
+          }
         }
         lastWifiConnectAttempt = millis();
       }
     } else {
+      wifiFailCount = 0;
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         if ((sysState.activeErrors & ERR_WIFI) || (sysState.acknowledgedErrors & ERR_WIFI)) {
           sysState.activeErrors &= ~ERR_WIFI;
@@ -4566,7 +4942,10 @@ void mainControlLoop(void* parameter) {
   unsigned long lastOledScheduleCheck = 0;
 
   for (;;) {
-    webSocket.loop();
+    updateMainWebServerLifecycle();
+    if (mainWebServerRunning) {
+      webSocket.loop();
+    }
     resetWatchdog();
 
     // Check physical hardware overrides
@@ -4597,18 +4976,24 @@ void mainControlLoop(void* parameter) {
       lastLEDUpdate = millis();
     }
 
-    // Check OLED blink state for active sensor errors (every 500ms)
+    // Check OLED blink state for visible active sensor errors (every 500ms)
     if (millis() - lastOledBlinkTime >= 500) {
-      uint16_t activeErr = 0;
+      bool shouldBlink = false;
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        activeErr = sysState.activeErrors;
+        if (sysState.oledPhysicalState && !sysState.otaInProgress) {
+          bool intEn = sensorCalibration.internalEnabled;
+          bool extEn = sensorCalibration.externalEnabled;
+          uint8_t layout = resolveOledLayout(displaySchedule.sensorDisplayMode, intEn, extEn);
+          bool waterBlinkVisible = (layout == 1 || layout == 3) && intEn && ((sysState.activeErrors & ERR_TEMP_INT) != 0);
+          bool extBlinkVisible = (layout == 2 || layout == 3) && extEn && ((sysState.activeErrors & ERR_TEMP_EXT) != 0);
+          shouldBlink = waterBlinkVisible || extBlinkVisible;
+          if (shouldBlink) {
+            sysState.oledBlinkState = !sysState.oledBlinkState;
+          }
+        }
         xSemaphoreGive(stateMutex);
       }
-      if ((activeErr & ERR_TEMP_INT) || (activeErr & ERR_TEMP_EXT)) {
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-          sysState.oledBlinkState = !sysState.oledBlinkState;
-          xSemaphoreGive(stateMutex);
-        }
+      if (shouldBlink) {
         updateOLED(false);
       }
       lastOledBlinkTime = millis();
@@ -4623,7 +5008,9 @@ void mainControlLoop(void* parameter) {
     // Perform WebSocket broadcast safely on Core 1
     if (wsBroadcastPending) {
       wsBroadcastPending = false;
-      broadcastRelayStates();
+      if (mainWebServerRunning) {
+        broadcastRelayStates();
+      }
     }
 
     // Check OLED operating schedule (every 10s)

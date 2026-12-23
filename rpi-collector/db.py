@@ -9,17 +9,19 @@ log = logging.getLogger(__name__)
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db():
     """Create tables if they don't already exist."""
-    with get_conn() as conn:
-        conn.executescript("""
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript("""
             CREATE TABLE IF NOT EXISTS status_readings (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 collected_at     TEXT    NOT NULL,          -- ISO-8601 UTC
@@ -57,7 +59,15 @@ def init_db():
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ip_allowlist (
+                id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip   TEXT    NOT NULL UNIQUE,
+                note TEXT    NOT NULL DEFAULT ''
+            );
         """)
+    finally:
+        conn.close()
 
     log.info("Database initialised at %s", DB_PATH)
 
@@ -68,33 +78,77 @@ def get_state(key: str, default=None):
     Returns *default* when the table does not yet exist (i.e. this is called
     before init_db() has run on a fresh deployment).
     """
+    conn = None
     try:
-        with get_conn() as conn:
-            row = conn.execute(
-                "SELECT value FROM collector_state WHERE key=?", (key,)
-            ).fetchone()
+        conn = get_conn()
+        row = conn.execute(
+            "SELECT value FROM collector_state WHERE key=?", (key,)
+        ).fetchone()
         if row is None:
             return default
         return row[0]
     except sqlite3.OperationalError:
         # Table hasn't been created yet — init_db() will create it shortly.
         return default
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def set_state(key: str, value) -> None:
     """Write (insert-or-replace) a scalar value into collector_state."""
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO collector_state (key, value) VALUES (?, ?)"
-            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, str(value)),
-        )
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO collector_state (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+    finally:
+        conn.close()
+
+
+def get_ip_allowlist() -> list:
+    """Return all allowlisted IPs from SQLite."""
+    conn = None
+    try:
+        conn = get_conn()
+        rows = conn.execute("SELECT ip, note FROM ip_allowlist ORDER BY id ASC").fetchall()
+        return [{"ip": r["ip"], "note": r["note"]} for r in rows]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def set_ip_allowlist(entries: list) -> None:
+    """Replace the IP allowlist in SQLite."""
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute("DELETE FROM ip_allowlist")
+            for item in entries:
+                ip = str(item.get("ip", "")).strip()
+                note = str(item.get("note", "")).strip()
+                if ip:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ip_allowlist (ip, note) VALUES (?, ?)",
+                        (ip, note),
+                    )
+    finally:
+        conn.close()
 
 
 def purge_old_records(retention_days: int):
     """Delete rows older than retention_days from both tables."""
     cutoff = f"datetime('now', '-{retention_days} days')"
-    with get_conn() as conn:
-        conn.execute(f"DELETE FROM status_readings WHERE collected_at < {cutoff}")
-        conn.execute(f"DELETE FROM log_entries    WHERE collected_at < {cutoff}")
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute(f"DELETE FROM status_readings WHERE collected_at < {cutoff}")
+            conn.execute(f"DELETE FROM log_entries    WHERE collected_at < {cutoff}")
+    finally:
+        conn.close()
     log.debug("Purge complete (retention=%d days)", retention_days)

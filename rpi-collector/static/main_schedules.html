@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Schedules - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.9">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Schedules</h1>
+                <p>Manage daily recurring equipment schedules</p>
+            </div>
+            <div class="header-controls">
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="header-actions">
+            <a href="/" class="button">Back to Dashboard</a>
+        </div>
+        <div class="card">
+            <h3 id="formTitle">Add Schedule</h3>
+            <div class="form-group">
+                <label for="relaySelect">Select Relay:</label>
+                <select id="relaySelect">
+                    <option value="" disabled selected>Select Relay</option>
+                    <option value="1">WaveMaker</option>
+                    <option value="2">Light</option>
+                    <option value="3">Air Pump</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="onTime">Start Time:</label>
+                <input type="time" id="onTime">
+            </div>
+            <div class="form-group">
+                <label for="offTime">End Time:</label>
+                <input type="time" id="offTime">
+            </div>
+            <div class="form-group">
+                <label>Select Days:</label>
+                <div class="day-checkboxes" id="daysGrid"></div>
+            </div>
+            <button id="saveBtn" class="button" style="width:100%;" onclick="saveSchedule()">Add Schedule</button>
+            <button id="cancelBtn" class="button hidden" style="width:100%; margin-top:10px; background-color:#757575;" onclick="cancelEdit()">Cancel Edit</button>
+        </div>
+
+        <div class="header-actions" style="margin-top:8px;">
+            <h3 style="color:var(--primary-color); margin:0;">Configured Schedules</h3>
+            <button class="btn btn-sm btn-secondary" onclick="loadSchedules()">Refresh</button>
+        </div>
+        <table class="schedule-table main-sched-table" id="schedTable">
+            <tr>
+                <th>Relay</th>
+                <th>On Time</th>
+                <th>Off Time</th>
+                <th>Days</th>
+                <th>Status</th>
+                <th>Action</th>
+            </tr>
+        </table>
+    </div>
+    <div id="toast"></div>
+    <script>
+        const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+        const relayNames = { 1: 'WaveMaker', 2: 'Light', 3: 'Air Pump' };
+        let allSchedules = [];
+        let editingId = null;
+
+        function initDays() {
+            const g = document.getElementById('daysGrid');
+            dayNames.forEach((d, i) => {
+                const lbl = document.createElement('label');
+                lbl.innerHTML = `<input type="checkbox" class="dayCb" value="${i}"><span class="checkmark"></span> ${d}`;
+                g.appendChild(lbl);
+            });
+        }
+
+        async function loadSchedules() {
+            try {
+                allSchedules = await apiJson('/api/esp32/schedules');
+                const table = document.getElementById('schedTable');
+                table.innerHTML = `<tr>
+                    <th>Relay</th>
+                    <th>On Time</th>
+                    <th>Off Time</th>
+                    <th>Days</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                </tr>`;
+                allSchedules.forEach((s, idx) => {
+                    const row = table.insertRow();
+                    const relayVal = s.relay !== undefined ? s.relay : s.relayNumber;
+                    const activeDays = (s.daysOfWeek || []).map((v, i) => v ? dayNames[i] : null).filter(Boolean).join(', ');
+                    row.insertCell(0).textContent = relayNames[relayVal] || relayVal;
+                    row.insertCell(1).textContent = `${String(s.onHour).padStart(2, '0')}:${String(s.onMinute).padStart(2, '0')}`;
+                    row.insertCell(2).textContent = `${String(s.offHour).padStart(2, '0')}:${String(s.offMinute).padStart(2, '0')}`;
+                    row.insertCell(3).textContent = activeDays;
+                    row.insertCell(4).textContent = s.enabled ? 'Active' : 'Inactive';
+
+                    const act = row.insertCell(5);
+                    const tBtn = document.createElement('button');
+                    tBtn.className = 'action-button ' + (s.enabled ? 'deactivate' : 'activate');
+                    tBtn.textContent = s.enabled ? 'Deactivate' : 'Activate';
+                    tBtn.onclick = () => toggleSchedule(idx, !s.enabled);
+
+                    const eBtn = document.createElement('button');
+                    eBtn.className = 'action-button edit';
+                    eBtn.textContent = 'Edit';
+                    eBtn.onclick = () => startEdit(idx);
+
+                    const dBtn = document.createElement('button');
+                    dBtn.className = 'action-button delete';
+                    dBtn.textContent = 'Delete';
+                    dBtn.onclick = () => deleteSchedule(idx);
+
+                    act.append(tBtn, eBtn, dBtn);
+                });
+            } catch (err) {
+                showToast('Failed to load schedules: ' + err.message, 'error');
+            }
+        }
+
+        function startEdit(idx) {
+            const s = allSchedules[idx];
+            if (!s) return;
+            editingId = idx;
+            document.getElementById('relaySelect').value = s.relay !== undefined ? s.relay : s.relayNumber;
+            document.getElementById('onTime').value = String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0');
+            document.getElementById('offTime').value = String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0');
+            document.querySelectorAll('.dayCb').forEach((cb, i) => { cb.checked = !!(s.daysOfWeek && s.daysOfWeek[i]); });
+            document.getElementById('formTitle').textContent = 'Edit Schedule';
+            document.getElementById('saveBtn').textContent = 'Save Changes';
+            document.getElementById('cancelBtn').classList.remove('hidden');
+            window.scrollTo(0, 0);
+        }
+
+        function cancelEdit() {
+            editingId = null;
+            document.getElementById('relaySelect').value = '';
+            document.getElementById('onTime').value = '';
+            document.getElementById('offTime').value = '';
+            document.querySelectorAll('.dayCb').forEach(cb => { cb.checked = false; });
+            document.getElementById('formTitle').textContent = 'Add Schedule';
+            document.getElementById('saveBtn').textContent = 'Add Schedule';
+            document.getElementById('cancelBtn').classList.add('hidden');
+        }
+
+        async function saveSchedule() {
+            const relay = document.getElementById('relaySelect').value;
+            const onTime = document.getElementById('onTime').value;
+            const offTime = document.getElementById('offTime').value;
+            const days = Array.from(document.querySelectorAll('.dayCb')).map(cb => cb.checked);
+            if (!relay || !onTime || !offTime || days.every(d => !d)) {
+                return showToast('Please select a relay, start time, end time, and at least one day', 'error');
+            }
+            const url = editingId !== null ? '/api/esp32/schedule/edit' : '/api/esp32/schedule/add';
+            const body = { relay, onTime, offTime, days };
+            if (editingId !== null) body.id = editingId;
+            try {
+                await apiJson(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                showToast(editingId !== null ? 'Schedule updated' : 'Schedule added', 'success');
+                cancelEdit();
+                loadSchedules();
+            } catch (err) {
+                showToast('Failed to save schedule: ' + err.message, 'error');
+            }
+        }
+
+        async function toggleSchedule(id, enabled) {
+            try {
+                await apiJson('/api/esp32/schedule/update', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id, enabled })
+                });
+                showToast(enabled ? 'Schedule activated' : 'Schedule deactivated', 'success');
+                loadSchedules();
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function deleteSchedule(id) {
+            try {
+                await apiJson('/api/esp32/schedule/delete?id=' + id, { method: 'DELETE' });
+                showToast('Schedule deleted', 'success');
+                loadSchedules();
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => { initDays(); loadSchedules(); });
+    </script>
+</body>
+</html>

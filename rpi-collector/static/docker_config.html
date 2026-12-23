@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Docker &amp; Collector Config - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.9">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Docker &amp; Collector Config</h1>
+                <p>Port 80 WebServer override, ESP32 integration &amp; maintenance mode</p>
+            </div>
+            <div class="header-controls">
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <!-- Port 80 WebUI Temporary Override -->
+        <div class="card">
+            <div class="header-actions">
+                <h3 style="margin-bottom:0;">ESP32 Port 80 WebServer Override</h3>
+                <button class="btn btn-sm btn-secondary" onclick="loadWebUiStatus()">Refresh Status</button>
+            </div>
+            <p style="font-size:0.9rem; color:var(--text-light); margin-bottom:12px;">
+                Port 80 is automatically stopped while Docker is connected to save ESP32 RAM.
+                Temporarily enable it here for direct testing if needed.
+            </p>
+            <div class="relay-row">
+                <span>Current Port 80 Status</span>
+                <span id="port80Badge" class="badge badge-ok">Checking...</span>
+            </div>
+            <div class="grid-2" style="margin-top:12px;">
+                <div class="form-group">
+                    <label for="overrideDuration">Enable Duration</label>
+                    <select id="overrideDuration">
+                        <option value="5">5m</option>
+                        <option value="10" selected>10m</option>
+                        <option value="30">30m</option>
+                        <option value="60">1H</option>
+                        <option value="0">Never (Manual Disable)</option>
+                    </select>
+                </div>
+                <div class="form-group" style="display:flex; align-items:flex-end; gap:10px;">
+                    <button class="btn" onclick="setWebUiOverride(true)">Enable Port 80</button>
+                    <button class="btn btn-secondary" onclick="setWebUiOverride(false)">Disable Port 80</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ESP32 Docker Integration -->
+        <div class="card" id="dockerCfgCard">
+            <h3>ESP32 Docker Integration</h3>
+            <div class="checkbox-row">
+                <input type="checkbox" id="dockerEnabled" onchange="toggleDockerWarning()">
+                <label for="dockerEnabled" style="margin:0;">Enable Port 82 Collector API on ESP32</label>
+            </div>
+            <div id="dockerDisableWarning" class="error-banner hidden" style="margin-bottom:12px;">
+                <span>Warning: Disabling Docker integration will cut off the Docker container's access to the ESP32 (live status, logs, and controls from Docker will stop working). The ESP32 will automatically start its Port 80 WebUI so you can re-enable it directly from the ESP32.</span>
+            </div>
+            <button id="saveDockerCfgBtn" class="btn" onclick="saveDockerConfig()">Save ESP32 Docker Setting</button>
+        </div>
+
+        <!-- Maintenance Mode -->
+        <div class="card">
+            <h3>Docker Maintenance Mode</h3>
+            <p id="maintStatus" style="margin-bottom:12px; color:var(--text-light);">Status: Checking...</p>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="maintHours">Hours (0-72)</label>
+                    <input type="number" id="maintHours" min="0" max="72" value="1">
+                </div>
+                <div class="form-group">
+                    <label for="maintMins">Minutes (0-59)</label>
+                    <input type="number" id="maintMins" min="0" max="59" value="0">
+                </div>
+            </div>
+            <div class="actions-row">
+                <button class="btn btn-warning" onclick="setMaintenance('start')">Start Maintenance</button>
+                <button class="btn btn-secondary" onclick="setMaintenance('stop')">Stop Maintenance</button>
+            </div>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        const dockerTracker = initDirtyTracker({
+            card: 'dockerCfgCard',
+            btn: 'saveDockerCfgBtn',
+            defaultLabel: 'Save ESP32 Docker Setting',
+            getSnapshot: () => String(document.getElementById('dockerEnabled').checked)
+        });
+
+        async function loadWebUiStatus() {
+            try {
+                const s = await apiJson('/api/esp32/status');
+                const b = document.getElementById('port80Badge');
+                if (s.webui_active) {
+                    const rem = s.webui_remaining_sec > 0 ? ' (' + Math.ceil(s.webui_remaining_sec / 60) + 'm left)' : ' (No timeout)';
+                    b.textContent = 'Active' + (s.webui_manual ? rem : '');
+                    b.className = 'badge badge-warn';
+                } else {
+                    b.textContent = 'Stopped (RAM Saved)';
+                    b.className = 'badge badge-ok';
+                }
+            } catch (err) {
+                document.getElementById('port80Badge').textContent = 'ESP32 Offline';
+                document.getElementById('port80Badge').className = 'badge badge-err';
+            }
+        }
+
+        async function setWebUiOverride(enable) {
+            const durationMinutes = parseInt(document.getElementById('overrideDuration').value, 10);
+            try {
+                await apiJson('/api/esp32/webui', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: enable, durationMinutes })
+                });
+                showToast(enable ? 'Port 80 WebUI enabled' : 'Port 80 WebUI disabled', 'success');
+                loadWebUiStatus();
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        function toggleDockerWarning() {
+            const enabled = document.getElementById('dockerEnabled').checked;
+            document.getElementById('dockerDisableWarning').classList.toggle('hidden', enabled);
+        }
+
+        async function loadDockerConfig() {
+            try {
+                const d = await apiJson('/api/esp32/dockerConfig');
+                document.getElementById('dockerEnabled').checked = !!d.enabled;
+                toggleDockerWarning();
+                dockerTracker.markSaved();
+            } catch (e) {}
+        }
+
+        async function saveDockerConfig() {
+            const enabled = document.getElementById('dockerEnabled').checked;
+            if (!enabled) {
+                const ok = confirm(
+                    'WARNING: Disabling Port 82 Collector API will cause this Docker container to lose access to the ESP32 ' +
+                    '(status polling, logs, and all controls from Docker will stop working).\n\n' +
+                    'The ESP32 will automatically enable its Port 80 WebUI so you can re-enable Docker integration directly on the ESP32.\n\n' +
+                    'Are you sure you want to disable it?'
+                );
+                if (!ok) return;
+            }
+            try {
+                await apiJson('/api/esp32/dockerConfig', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled })
+                });
+                dockerTracker.markSaved();
+                showToast(enabled ? 'ESP32 Docker config saved' : 'Docker integration disabled; ESP32 Port 80 WebUI will start', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function loadMaintenance() {
+            try {
+                const m = await apiJson('/api/maintenance');
+                document.getElementById('maintStatus').textContent =
+                    m.active ? ('Active until ' + m.until + ' UTC') : 'Status: Inactive';
+            } catch (e) {}
+        }
+
+        async function setMaintenance(action) {
+            try {
+                await apiJson('/api/maintenance', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action,
+                        hours: parseInt(document.getElementById('maintHours').value || '0', 10),
+                        minutes: parseInt(document.getElementById('maintMins').value || '0', 10)
+                    })
+                });
+                showToast('Maintenance mode updated', 'success');
+                loadMaintenance();
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            loadWebUiStatus();
+            loadDockerConfig();
+            loadMaintenance();
+        });
+    </script>
+</body>
+</html>

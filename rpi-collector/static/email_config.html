@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Email Alert Configuration - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.9">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Email Alert Configuration</h1>
+                <p>Choose whether Docker or the ESP32 sends email alerts</p>
+            </div>
+            <div class="header-controls">
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <!-- Sender Selection -->
+        <div class="card" id="senderCard">
+            <h3>Email Sender Mode</h3>
+            <div class="form-group">
+                <label for="senderSource">Who should send emails?</label>
+                <select id="senderSource" onchange="onSenderChange()">
+                    <option value="docker">Docker Collector (Recommended — supports periodic reports, offline &amp; error alerts)</option>
+                    <option value="esp32">ESP32 Directly (Standalone SMTP from ESP32)</option>
+                    <option value="off">Disabled (No emails)</option>
+                </select>
+            </div>
+            <p id="modeHint" style="font-size:0.88rem; color:var(--text-light);"></p>
+        </div>
+
+        <!-- Docker Collector Email Settings -->
+        <div class="card" id="dockerEmailCard">
+            <h3>Docker Collector SMTP &amp; Alert Settings</h3>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="smtpHost">SMTP Host</label>
+                    <input type="text" id="smtpHost" placeholder="smtp.gmail.com">
+                </div>
+                <div class="form-group">
+                    <label for="smtpPort">SMTP Port</label>
+                    <input type="number" id="smtpPort" value="465">
+                </div>
+                <div class="form-group">
+                    <label for="smtpSender">Sender Email</label>
+                    <input type="email" id="smtpSender">
+                </div>
+                <div class="form-group">
+                    <label for="smtpPass">SMTP App Password (leave blank to keep current)</label>
+                    <input type="password" id="smtpPass">
+                </div>
+                <div class="form-group">
+                    <label for="smtpRecipient">Recipient Email</label>
+                    <input type="email" id="smtpRecipient">
+                </div>
+                <div class="form-group">
+                    <label for="smtpSubject">Email Subject</label>
+                    <input type="text" id="smtpSubject" placeholder="Aquarium Control Logs">
+                </div>
+                <div class="form-group">
+                    <label for="smtpInterval">Periodic Status Interval (minutes, min 5)</label>
+                    <input type="number" id="smtpInterval" min="5" value="90">
+                </div>
+            </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="prefStatus">
+                <label for="prefStatus" style="margin:0;">Periodic Status Checks</label>
+            </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="prefErrors">
+                <label for="prefErrors" style="margin:0;">Sensor / System Error Alerts</label>
+            </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="prefOffline">
+                <label for="prefOffline" style="margin:0;">ESP32 Offline Alerts</label>
+            </div>
+            <div class="actions-row">
+                <button id="saveDockerEmailBtn" class="btn" onclick="saveAllEmail()">Save Email Settings</button>
+                <button class="btn btn-secondary" onclick="testDockerEmail()">Send Docker Test Email</button>
+            </div>
+        </div>
+
+        <!-- ESP32 Direct Email Settings -->
+        <div class="card hidden" id="esp32EmailCard">
+            <h3>ESP32 Direct SMTP Settings</h3>
+            <div class="form-group">
+                <label for="espSenderAccount">Sender Email</label>
+                <input type="email" id="espSenderAccount">
+            </div>
+            <div class="form-group">
+                <label for="espSenderPassword">App Password</label>
+                <input type="password" id="espSenderPassword">
+            </div>
+            <div class="form-group">
+                <label for="espRecipient">Recipient Email</label>
+                <input type="email" id="espRecipient">
+            </div>
+            <button id="saveEspEmailBtn" class="btn" onclick="saveAllEmail()">Save Email Settings</button>
+        </div>
+
+        <!-- Disabled Mode Save -->
+        <div class="card hidden" id="offEmailCard">
+            <p style="margin-bottom:12px; color:var(--text-light);">Both Docker Collector and ESP32 direct email alerts will be disabled.</p>
+            <button id="saveOffEmailBtn" class="btn" onclick="saveAllEmail()">Save Email Settings</button>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        const emailTracker = initDirtyTracker({
+            cards: ['senderCard', 'dockerEmailCard', 'esp32EmailCard', 'offEmailCard'],
+            btns: ['saveDockerEmailBtn', 'saveEspEmailBtn', 'saveOffEmailBtn'],
+            defaultLabel: 'Save Email Settings',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('senderSource').value,
+                document.getElementById('smtpHost').value,
+                document.getElementById('smtpPort').value,
+                document.getElementById('smtpSender').value,
+                document.getElementById('smtpPass').value,
+                document.getElementById('smtpRecipient').value,
+                document.getElementById('smtpSubject').value,
+                document.getElementById('smtpInterval').value,
+                document.getElementById('prefStatus').checked,
+                document.getElementById('prefErrors').checked,
+                document.getElementById('prefOffline').checked,
+                document.getElementById('espSenderAccount').value,
+                document.getElementById('espSenderPassword').value,
+                document.getElementById('espRecipient').value
+            ])
+        });
+
+        function onSenderChange() {
+            const src = document.getElementById('senderSource').value;
+            document.getElementById('dockerEmailCard').classList.toggle('hidden', src !== 'docker');
+            document.getElementById('esp32EmailCard').classList.toggle('hidden', src !== 'esp32');
+            document.getElementById('offEmailCard').classList.toggle('hidden', src !== 'off');
+
+            const hint = document.getElementById('modeHint');
+            if (src === 'docker') {
+                hint.textContent = 'Saving will enable Docker Collector emails and automatically disable ESP32 direct emails to prevent duplicates.';
+            } else if (src === 'esp32') {
+                hint.textContent = 'Saving will enable ESP32 direct emails and turn off Docker Collector emails to prevent duplicates.';
+            } else {
+                hint.textContent = 'Saving will disable email notifications on both Docker and the ESP32.';
+            }
+        }
+
+        async function loadAllEmail() {
+            let dockerData = null;
+            let espData = null;
+            try { dockerData = await apiJson('/api/email_config'); } catch (e) {}
+            try { espData = await apiJson('/api/esp32/emailConfig'); } catch (e) {}
+
+            if (dockerData) {
+                document.getElementById('smtpHost').value = dockerData.smtp_host || 'smtp.gmail.com';
+                document.getElementById('smtpPort').value = dockerData.smtp_port || 465;
+                document.getElementById('smtpSender').value = dockerData.smtp_sender || '';
+                document.getElementById('smtpRecipient').value = dockerData.smtp_recipient || '';
+                document.getElementById('smtpSubject').value = dockerData.smtp_subject || 'Aquarium Control Logs';
+                document.getElementById('smtpInterval').value = dockerData.email_interval_minutes || 90;
+                document.getElementById('prefStatus').checked = !!dockerData.include_status_check;
+                document.getElementById('prefErrors').checked = !!dockerData.include_errors;
+                document.getElementById('prefOffline').checked = !!dockerData.include_offline;
+            }
+
+            if (espData) {
+                document.getElementById('espSenderAccount').value = espData.senderAccount || '';
+                document.getElementById('espSenderPassword').value = espData.senderPassword || '';
+                document.getElementById('espRecipient').value = espData.recipient || '';
+            }
+
+            if (dockerData && dockerData.email_enabled) {
+                document.getElementById('senderSource').value = 'docker';
+            } else if (espData && espData.enabled) {
+                document.getElementById('senderSource').value = 'esp32';
+            } else {
+                document.getElementById('senderSource').value = 'off';
+            }
+            onSenderChange();
+            emailTracker.markSaved();
+        }
+
+        async function saveAllEmail() {
+            const src = document.getElementById('senderSource').value;
+            try {
+                if (src === 'docker') {
+                    const dockerBody = {
+                        smtp_host: document.getElementById('smtpHost').value.trim(),
+                        smtp_port: parseInt(document.getElementById('smtpPort').value || '465', 10),
+                        smtp_sender: document.getElementById('smtpSender').value.trim(),
+                        smtp_recipient: document.getElementById('smtpRecipient').value.trim(),
+                        smtp_subject: document.getElementById('smtpSubject').value.trim(),
+                        email_interval_minutes: parseInt(document.getElementById('smtpInterval').value || '90', 10),
+                        include_status_check: document.getElementById('prefStatus').checked,
+                        include_errors: document.getElementById('prefErrors').checked,
+                        include_offline: document.getElementById('prefOffline').checked
+                    };
+                    const pw = document.getElementById('smtpPass').value;
+                    if (pw) dockerBody.smtp_password = pw;
+
+                    await apiJson('/api/email_config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(dockerBody)
+                    });
+                    // Disable ESP32 direct email to avoid duplicates
+                    await apiJson('/api/esp32/emailConfig', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            enabled: false,
+                            senderAccount: document.getElementById('espSenderAccount').value,
+                            senderPassword: document.getElementById('espSenderPassword').value,
+                            recipient: document.getElementById('espRecipient').value
+                        })
+                    }).catch(() => {});
+                } else if (src === 'esp32') {
+                    await apiJson('/api/esp32/emailConfig', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            enabled: true,
+                            senderAccount: document.getElementById('espSenderAccount').value.trim(),
+                            senderPassword: document.getElementById('espSenderPassword').value,
+                            recipient: document.getElementById('espRecipient').value.trim()
+                        })
+                    });
+                    // Turn off Docker collector emails to avoid duplicates
+                    await apiJson('/api/email_config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ email_mode: 'off' })
+                    });
+                } else {
+                    await apiJson('/api/email_config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ email_mode: 'off' })
+                    });
+                    await apiJson('/api/esp32/emailConfig', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            enabled: false,
+                            senderAccount: document.getElementById('espSenderAccount').value,
+                            senderPassword: document.getElementById('espSenderPassword').value,
+                            recipient: document.getElementById('espRecipient').value
+                        })
+                    }).catch(() => {});
+                }
+                document.getElementById('smtpPass').value = '';
+                emailTracker.markSaved();
+                showToast('Email settings saved', 'success');
+            } catch (err) {
+                showToast('Failed to save: ' + err.message, 'error');
+            }
+        }
+
+        async function testDockerEmail() {
+            try {
+                const r = await apiJson('/api/email_test', { method: 'POST' });
+                showToast(r.message || 'Test email sent', 'success');
+            } catch (err) {
+                showToast('Test failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadAllEmail);
+    </script>
+</body>
+</html>

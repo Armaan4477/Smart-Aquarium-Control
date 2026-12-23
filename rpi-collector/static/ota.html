@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Firmware Update (OTA) - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.9">
+    <style>
+        .progress-container {
+            width: 100%;
+            background-color: var(--surface-alt);
+            border: 1px solid var(--border-color);
+            border-radius: var(--border-radius);
+            overflow: hidden;
+            margin: 14px 0;
+            height: 22px;
+        }
+        .progress-bar {
+            height: 100%;
+            background-color: var(--success-color);
+            width: 0%;
+            transition: width 0.2s ease;
+            color: #fff;
+            font-size: 0.78rem;
+            font-weight: 700;
+            line-height: 22px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Firmware Update (OTA)</h1>
+                <p>Upload new ESP32 firmware or roll back partition</p>
+            </div>
+            <div class="header-controls">
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <div id="pendingBanner" class="error-banner hidden" style="border-color:var(--warning-color); color:var(--warning-color); background:rgba(255,193,7,0.12);">
+            <span>A firmware update is scheduled to install at midnight.</span>
+            <button id="cancelSchedBtn" class="btn btn-danger btn-sm" onclick="cancelScheduledOta()">Cancel Scheduled Update</button>
+        </div>
+
+        <div class="card">
+            <h3>Current Firmware</h3>
+            <div class="relay-row"><span>Firmware Version</span><strong id="fwVer">--</strong></div>
+            <div class="relay-row"><span>Build Date</span><strong id="fwDate">--</strong></div>
+            <div class="relay-row"><span>Rollback Available</span><strong id="canRollback">--</strong></div>
+            <div style="margin-top:12px;">
+                <button id="rollbackBtn" class="btn btn-warning hidden" onclick="doRollback()">Rollback Previous Firmware</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>Upload Firmware (.bin)</h3>
+            <div class="info-note">
+                <strong>Tip:</strong> It is highly recommended to <a href="/backuprestore">backup your configuration</a> before performing an OTA update.
+            </div>
+            <div class="form-group">
+                <label for="binFile">Compiled .bin File:</label>
+                <input type="file" id="binFile" accept=".bin">
+            </div>
+            <div id="progressWrap" class="progress-container hidden">
+                <div id="progressBar" class="progress-bar">0%</div>
+            </div>
+            <div class="actions-row">
+                <button id="uploadNowBtn" class="button" style="flex:1; background-color:var(--success-color);" onclick="uploadFirmware(false)">Update Now</button>
+                <button id="uploadSchedBtn" class="button" style="flex:1;" onclick="uploadFirmware(true)">Schedule for Midnight</button>
+            </div>
+            <span class="warning-text">Do not close this page or turn off the device during update!</span>
+            <p id="otaMsg" style="margin-top:12px; color:var(--text-light); text-align:center;"></p>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        async function loadOtaStatus() {
+            try {
+                const d = await apiJson('/api/esp32/ota_status');
+                document.getElementById('fwVer').textContent = d.version || '--';
+                document.getElementById('fwDate').textContent = d.date || '--';
+                document.getElementById('canRollback').textContent = d.canRollback ? 'Yes' : 'No';
+                document.getElementById('rollbackBtn').classList.toggle('hidden', !d.canRollback);
+                document.getElementById('pendingBanner').classList.toggle('hidden', !d.pendingUpdate);
+            } catch (err) {
+                showToast('Failed to load OTA status: ' + err.message, 'error');
+            }
+        }
+
+        async function waitForEsp32Reconnect(successLabel) {
+            const msg = document.getElementById('otaMsg');
+            const bar = document.getElementById('progressBar');
+            const start = Date.now();
+            // Give the ESP32 a few seconds to actually reboot before probing
+            await new Promise(r => setTimeout(r, 4000));
+            while (Date.now() - start < 60000) {
+                try {
+                    const d = await apiJson('/api/esp32/ota_status');
+                    document.getElementById('fwVer').textContent = d.version || '--';
+                    document.getElementById('fwDate').textContent = d.date || '--';
+                    document.getElementById('canRollback').textContent = d.canRollback ? 'Yes' : 'No';
+                    document.getElementById('rollbackBtn').classList.toggle('hidden', !d.canRollback);
+                    document.getElementById('pendingBanner').classList.toggle('hidden', !d.pendingUpdate);
+                    bar.style.width = '100%';
+                    bar.style.backgroundColor = 'var(--success-color)';
+                    bar.textContent = 'Complete';
+                    msg.textContent = successLabel + ' (Running ' + (d.version || 'latest') + ')';
+                    showToast(successLabel, 'success');
+                    return;
+                } catch (e) {
+                    await new Promise(r => setTimeout(r, 2000));
+                }
+            }
+            msg.textContent = 'ESP32 is taking longer than expected to reconnect. Please refresh the page.';
+        }
+
+        function uploadFirmware(isScheduled) {
+            const file = document.getElementById('binFile').files[0];
+            if (!file || !file.name.endsWith('.bin')) {
+                return showToast('Please select a valid .bin file', 'error');
+            }
+
+            const nowBtn = document.getElementById('uploadNowBtn');
+            const schedBtn = document.getElementById('uploadSchedBtn');
+            const wrap = document.getElementById('progressWrap');
+            const bar = document.getElementById('progressBar');
+            const msg = document.getElementById('otaMsg');
+
+            nowBtn.disabled = true;
+            schedBtn.disabled = true;
+            wrap.classList.remove('hidden');
+            bar.style.width = '0%';
+            bar.style.backgroundColor = 'var(--success-color)';
+            bar.textContent = '0%';
+            msg.textContent = 'Uploading firmware via port 82...';
+
+            const fd = new FormData();
+            fd.append('update', file, file.name);
+
+            const xhr = new XMLHttpRequest();
+            let progTimer = null;
+            const startEspProgressPoll = () => {
+                if (progTimer) return;
+                progTimer = setInterval(async () => {
+                    try {
+                        const p = await apiJson('/api/esp32/ota_progress');
+                        if (p.active) {
+                            const pct = p.percent || 0;
+                            bar.style.width = pct + '%';
+                            bar.textContent = pct < 100 ? ('Flashing ESP32: ' + pct + '%') : 'Finalizing...';
+                            msg.textContent = 'Streaming firmware to ESP32 over Wi-Fi (' + pct + '%)...';
+                        }
+                    } catch (e) {}
+                }, 300);
+            };
+            const stopEspProgressPoll = () => {
+                if (progTimer) { clearInterval(progTimer); progTimer = null; }
+            };
+
+            xhr.upload.addEventListener('progress', (e) => {
+                if (e.lengthComputable) {
+                    const pct = Math.round((e.loaded / e.total) * 100);
+                    if (pct < 100) {
+                        bar.style.width = pct + '%';
+                        bar.textContent = 'Uploading: ' + pct + '%';
+                    } else {
+                        msg.textContent = 'Uploaded to Docker, flashing ESP32...';
+                        startEspProgressPoll();
+                    }
+                }
+            });
+
+            xhr.addEventListener('load', () => {
+                stopEspProgressPoll();
+                nowBtn.disabled = false;
+                schedBtn.disabled = false;
+                if (xhr.status === 200 && xhr.responseText.trim() === 'OK') {
+                    bar.style.width = '100%';
+                    bar.textContent = 'Done';
+                    if (isScheduled) {
+                        msg.textContent = 'Update scheduled for midnight!';
+                        document.getElementById('pendingBanner').classList.remove('hidden');
+                        showToast('Update scheduled for midnight', 'success');
+                    } else {
+                        msg.textContent = 'Update successful! Waiting for ESP32 to reboot...';
+                        waitForEsp32Reconnect('Update complete! ESP32 is back online.');
+                    }
+                } else {
+                    bar.style.backgroundColor = 'var(--error-color)';
+                    bar.textContent = 'Failed';
+                    msg.textContent = 'Upload failed: HTTP ' + xhr.status + (xhr.responseText ? ' (' + xhr.responseText + ')' : '');
+                    showToast('OTA failed: HTTP ' + xhr.status, 'error');
+                }
+            });
+
+            xhr.addEventListener('error', () => {
+                stopEspProgressPoll();
+                nowBtn.disabled = false;
+                schedBtn.disabled = false;
+                bar.style.backgroundColor = 'var(--error-color)';
+                bar.textContent = 'Error';
+                msg.textContent = 'Network error during upload.';
+                showToast('Network error during upload', 'error');
+            });
+
+            xhr.open('POST', '/api/esp32/update' + (isScheduled ? '?schedule=true' : ''), true);
+            xhr.send(fd);
+        }
+
+        async function cancelScheduledOta() {
+            if (!confirm('Cancel the scheduled midnight firmware update? The ESP32 will stay on the current firmware without rebooting.')) return;
+            const btn = document.getElementById('cancelSchedBtn');
+            btn.disabled = true;
+            try {
+                await apiJson('/api/esp32/ota_cancel', { method: 'POST' });
+                document.getElementById('pendingBanner').classList.add('hidden');
+                document.getElementById('otaMsg').textContent = 'Scheduled firmware update cancelled.';
+                showToast('Scheduled update cancelled', 'success');
+                loadOtaStatus();
+            } catch (err) {
+                showToast('Cancel failed: ' + err.message, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        async function doRollback() {
+            if (!confirm('Roll back to the previous firmware and reboot?')) return;
+            const msg = document.getElementById('otaMsg');
+            msg.textContent = 'Rollback triggered! Waiting for ESP32 to reboot...';
+            try {
+                await apiJson('/api/esp32/rollback', { method: 'POST' });
+                waitForEsp32Reconnect('Rollback complete! ESP32 is back online.');
+            } catch (err) {
+                showToast('Rollback failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadOtaStatus);
+    </script>
+</body>
+</html>

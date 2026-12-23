@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Backup &amp; Restore - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js?v=20.10.8"></script>
+    <link rel="stylesheet" href="/static/style.css?v=20.10.9">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Backup &amp; Restore</h1>
+                <p>Export or restore ESP32 schedules and settings</p>
+            </div>
+            <div class="header-controls">
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="header-actions">
+            <a href="/devicesettings" class="button">Back to Device Settings</a>
+        </div>
+        <div class="card">
+            <h3>Download Backup</h3>
+            <div class="info-note">
+                Includes all equipment schedules, temporary schedules, display settings, sensor calibration, and network configuration.
+            </div>
+            <button class="button" style="width:100%;" onclick="downloadBackup()">Download Backup JSON</button>
+        </div>
+
+        <div class="card">
+            <h3>Restore from Backup</h3>
+            <div class="form-group">
+                <label for="backupFile">Select Backup JSON File</label>
+                <input type="file" id="backupFile" accept=".json,application/json">
+            </div>
+            <div class="actions-row">
+                <button class="button" style="flex:1; background-color:#607D8B;" onclick="checkBackup()">Validate Backup</button>
+                <button class="button override" style="flex:1;" onclick="restoreBackup()">Restore Backup</button>
+            </div>
+            <span class="warning-text">Restoring a backup will overwrite existing settings and automatically reboot the ESP32.</span>
+            <p id="restoreStatus" style="margin-top:12px; color:var(--text-light); text-align:center;"></p>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        async function downloadBackup() {
+            try {
+                const data = await apiJson('/api/esp32/backup');
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = 'aquarium_backup.json';
+                a.click();
+                showToast('Backup downloaded', 'success');
+            } catch (err) {
+                showToast('Backup failed: ' + err.message, 'error');
+            }
+        }
+
+        async function readSelectedJson() {
+            const file = document.getElementById('backupFile').files[0];
+            if (!file) throw new Error('Please choose a JSON file');
+            return JSON.parse(await file.text());
+        }
+
+        async function checkBackup() {
+            try {
+                const json = await readSelectedJson();
+                const res = await apiJson('/api/esp32/restore/check', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(json)
+                });
+                document.getElementById('restoreStatus').textContent = 'Backup valid (version: ' + (res.version || 'OK') + ')';
+                showToast('Backup validated', 'success');
+            } catch (err) {
+                showToast('Validation failed: ' + err.message, 'error');
+            }
+        }
+
+        async function restoreBackup() {
+            if (!confirm('Restore this backup to the ESP32? The device will reboot.')) return;
+            try {
+                const json = await readSelectedJson();
+                await apiJson('/api/esp32/restore', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(json)
+                });
+                showToast('Backup restored! ESP32 is rebooting.', 'success');
+            } catch (err) {
+                showToast('Restore failed: ' + err.message, 'error');
+            }
+        }
+    </script>
+</body>
+</html>

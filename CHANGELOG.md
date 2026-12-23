@@ -4,9 +4,25 @@ This document outlines the major version rewrites, feature additions and histori
 
 ---
 
+## v21.x (Dec 2026)
+
+### v21.0.1 (23 Dec 2026) *(Current)*
+- **ArduinoJson `StaticJsonAllocator` OOM Fix (`automation/automation.ino`)**:
+  - Defined `#define ARDUINOJSON_POOL_CAPACITY 16` before `#include <ArduinoJson.h>` so ArduinoJson v7 variant pools fit within `StaticJsonAllocator<512/1024>` on 32-bit ESP32, fixing `"Invalid request"` / `"Invalid JSON"` errors across schedule add/edit/update, display control, and other JSON POST endpoints.
+  - Added `.isNull()` guards in `handleEditSchedule()` and bumped `StaticJsonAllocator` capacities for `handleGetEmailConfig`, `handleGetAutoRebootConfig` (`1024`), and `handleSaveIpAllowlist` (`2048`).
+  - Updated `handleOtaStatus()` to return `version`, `date`, `canRollback`, and `pendingUpdate`.
+- **Dynamic Port 80 Lifecycle & Full Port 82 API (`automation/automation.ino`)**:
+  - Expanded `apiHttpServer` (port 82, `max_uri_handlers = 64`, `stack_size = 8192`) with all 55 equipment, schedule, display, calibration, network, backup/restore, and OTA (`/update`) routes, bypassing browser Basic Auth on port 82.
+  - Implemented 3× 30s (90s) Docker connection tracking: at boot and runtime, Port 80 (`httpServer`) and WebSockets (`port 81`) stay stopped while Docker is connected to free heap/stack memory, and start automatically after 3 missed 30s pings (or immediately when Docker integration is disabled / in AP setup mode).
+  - Added `POST /api/webui/override` for timed Port 80 overrides (`5m`, `10m`, `30m`, `1H`, `Never`).
+- **Multi-Page Offline Docker WebUI & SQLite Auth (`rpi-collector/`)**:
+  - Replaced `/proxy/<path>` with dedicated on-demand `/api/esp32/*` routes targeting port 82 (`PING_INTERVAL = 30`s), and updated `collector.py` uptime increment to `config.PING_INTERVAL`.
+  - Added Docker-local HTTP Basic Auth & IP Allowlist middleware in `api.py` + `db.py` (with proper SQLite connection closing, WAL init in `init_db()`, `::ffff:` IPv4 normalization, and auto-saving `/authconfig` UI).
+  - Redesigned `rpi-collector/static/` into a 100% offline, multi-page WebUI matching the ESP32 theme, button/temperature card styles, live header RTC clock, detailed Chart.js temperature graph (with dynamic Y-axis precision, downsampling, and day-boundary pills), unified Email sender selector (Docker vs ESP32 vs Off), and categorized Device Settings.
+
 ## v20.x (Jul - Dec 2026)
 
-### v20.10.0 (21 Dec 2026) *(Current)*
+### v20.10.0 (21 Dec 2026)
 - **Static Memory & Heap Exhaustion Fixes (`automation/automation.ino`)**:
   - Replaced `WebServer` on ports 80 and 82 with ESP-IDF's `esp_http_server` (`esp_http_server.h`), streaming request bodies via `httpd_req_recv()` into fixed buffers (including `/api/restore`, `/api/restore/check`, and multipart `/update` OTA uploads) with zero `String` allocations.
   - Added a custom `StaticJsonAllocator<N>` for ArduinoJson 7 so all 23 `JsonDocument` instances use stack or shared static pools instead of the heap.

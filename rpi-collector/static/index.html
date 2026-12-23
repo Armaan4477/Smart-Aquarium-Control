@@ -3,437 +3,134 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Smart Aquarium Dashboard</title>
-    <!-- Favicon -->
+    <title>Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <!-- Fonts -->
-    <link rel="stylesheet" href="/static/fonts.css">
-    <!-- Chart.js -->
+    <script src="/static/theme.js?v=20.10.8"></script>
     <script src="/static/vendor/chart.js"></script>
     <script src="/static/vendor/moment.min.js"></script>
     <script src="/static/vendor/chartjs-adapter-moment.min.js"></script>
-    <!-- Custom CSS -->
-    <link rel="stylesheet" href="/static/style.css?v=20.8.0">
+    <link rel="stylesheet" href="/static/style.css?v=20.10.11">
 </head>
 <body>
-    <div class="background-blobs">
-        <div class="blob blob-1"></div>
-        <div class="blob blob-2"></div>
-    </div>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Smart Aquarium Control</h1>
+                <p>Docker Collector &amp; ESP32 Automation Dashboard</p>
+            </div>
+            <div class="header-controls">
+                <span class="status-pill">
+                    <span id="conn-dot" class="dot"></span>
+                    <span id="conn-text">Loading...</span>
+                </span>
+                <button class="btn btn-header btn-sm" onclick="manualRefresh()">Refresh</button>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
+            </div>
+        </div>
+    </header>
 
     <div class="container">
-        <header class="glass-panel header">
-            <h1>Smart Aquarium</h1>
-            <div class="header-controls">
-                <button id="refresh-btn" class="glass-button">Refresh</button>
-                <div class="status-indicator">
-                    <span id="conn-status" class="dot loading"></span>
-                    <span id="conn-text">Connecting...</span>
+        <div id="errorSection" class="hidden"></div>
+
+        <!-- 1. Temperature -->
+        <div class="card">
+            <div class="temperature-grid">
+                <div class="temperature-item internal">
+                    <div class="temperature-label">Water Sensor</div>
+                    <div class="sensor-row">
+                        <span class="sensor-label">Temperature:</span>
+                        <span class="temperature-value" id="val-water">-- °C</span>
+                    </div>
+                </div>
+                <div class="temperature-item external">
+                    <div class="temperature-label">Ambient Sensor</div>
+                    <div class="sensor-row">
+                        <span class="sensor-label">Temperature:</span>
+                        <span class="temperature-value" id="val-ambient">-- °C</span>
+                    </div>
                 </div>
             </div>
-        </header>
-
-        <!-- System Error Banner (Hidden by default) -->
-        <div id="system-error-banner" class="error-banner hidden">
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="error-icon"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
-            <span id="system-error-text">System Error Active</span>
         </div>
 
-        <main>
-            <!-- Current Status Cards -->
-            <section class="cards-grid">
-                <!-- Water Sensor -->
+        <!-- 2. Relay Buttons -->
+        <div class="card">
+            <h3>Equipment Control</h3>
+            <div class="relay-buttons">
+                <button class="button off" id="relay-btn-1" onclick="toggleRelay(1)">WaveMaker</button>
+                <button class="button off" id="relay-btn-3" onclick="toggleRelay(3)">Air Pump</button>
+                <button class="button off" id="relay-btn-2" onclick="toggleRelay(2)">Light</button>
+            </div>
+            <div class="relay-buttons" style="margin-top: 15px;">
+                <button class="button special-button" id="btn-feeding" onclick="toggleFeeding()">Feeding Mode (5m)</button>
+                <button class="button special-button" id="btn-light-mode" onclick="changeLight()">Change Light Color</button>
+            </div>
+        </div>
 
-                <div class="glass-panel sensor-card">
-                    <div class="sensor-card-header">
-                        <div class="sensor-card-icon temp-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"></path></svg>
-                        </div>
-                        <span class="sensor-card-label">Water Sensor</span>
-                    </div>
-                    <div class="sensor-card-body">
-                        <p class="sensor-value" id="val-int-temp">--°C</p>
-                    </div>
+        <!-- 3. Temperature Graph -->
+        <div class="card">
+            <div class="header-actions">
+                <h3 style="margin-bottom:0;">Temperature History</h3>
+                <div class="actions-row">
+                    <select id="time-range" onchange="loadChart()" style="width:auto; padding:6px 10px; font-size:0.88rem;">
+                        <option value="60">Last 1 Hour</option>
+                        <option value="720">Last 12 Hours</option>
+                        <option value="1440">Last 24 Hours</option>
+                        <option value="4320" selected>Last 3 Days</option>
+                        <option value="7200">Last 5 Days</option>
+                        <option value="10080">Last 7 Days</option>
+                        <option value="21600">Last 15 Days</option>
+                        <option value="43200">Last 30 Days</option>
+                        <option value="0">All Time</option>
+                    </select>
                 </div>
+            </div>
+            <div class="chart-wrap">
+                <canvas id="tempChart"></canvas>
+            </div>
+        </div>
 
-                <!-- Ambient Sensor -->
-                <div class="glass-panel sensor-card">
-                    <div class="sensor-card-header">
-                        <div class="sensor-card-icon temp-icon-alt">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"></path></svg>
-                        </div>
-                        <span class="sensor-card-label">Ambient Sensor</span>
-                    </div>
-                    <div class="sensor-card-body">
-                        <p class="sensor-value" id="val-ext-temp">--°C</p>
-                    </div>
-                </div>
+        <!-- 4. System Status -->
+        <div class="card">
+            <h3>System Status</h3>
+            <div class="relay-row">
+                <span>ESP32 Uptime</span>
+                <strong id="val-uptime">--</strong>
+            </div>
+            <div class="relay-row">
+                <span>Port 80 WebUI</span>
+                <span id="badge-webui" class="badge badge-ok">Unknown</span>
+            </div>
+            <div class="relay-row">
+                <span>Time Sync</span>
+                <span id="badge-timesync" class="badge badge-warn">--</span>
+            </div>
+            <div class="relay-row">
+                <span>ESP32 Free Heap</span>
+                <strong id="val-heap">--</strong>
+            </div>
+            <div class="relay-row">
+                <span>Collector DB Rows</span>
+                <strong id="val-db-rows">--</strong>
+            </div>
+        </div>
 
-                <!-- Relays -->
-                <div class="glass-panel relays-card">
-                    <div class="sensor-card-header">
-                        <div class="sensor-card-icon relay-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-                        </div>
-                        <span class="sensor-card-label">Relays</span>
-                    </div>
-                    <div class="relays-list" id="val-relays">
-                        <div class="relay-row">
-                            <span class="relay-name">WaveMaker</span>
-                            <div class="relay-status-group">
-                                <button class="relay-toggle" id="relay-toggle-1" onclick="toggleRelay(1)">OFF</button>
-                                <span class="override-badge hidden" id="override-1">OVR</span>
-                            </div>
-                        </div>
-                        <div class="relay-row">
-                            <span class="relay-name">Light</span>
-                            <div class="relay-status-group">
-                                <button class="relay-toggle" id="relay-toggle-2" onclick="toggleRelay(2)">OFF</button>
-                                <span class="override-badge hidden" id="override-2">OVR</span>
-                            </div>
-                        </div>
-                        <div class="relay-row">
-                            <span class="relay-name">Air Pump</span>
-                            <div class="relay-status-group">
-                                <button class="relay-toggle" id="relay-toggle-3" onclick="toggleRelay(3)">OFF</button>
-                                <span class="override-badge hidden" id="override-3">OVR</span>
-                            </div>
-                        </div>
-                        <div class="relay-row">
-                            <span class="relay-name">Change Light</span>
-                            <div class="relay-status-group">
-                                <button class="relay-toggle" id="btn-light-mode" onclick="changeLight()">TOGGLE</button>
-                            </div>
-                        </div>
-                        <div class="relay-row relay-row-sep">
-                            <span class="relay-name">Feeding Mode</span>
-                            <div class="relay-status-group">
-                                <button class="relay-toggle" id="btn-feeding" onclick="toggleFeedingMode()">ACTIVATE</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+        <!-- 5. Navigation Buttons -->
+        <div class="card">
+            <h3>Management &amp; Tools</h3>
+            <div class="navigation-buttons" style="margin-bottom:0;">
+                <a href="/tempschedules" class="button nav-button">Temp Schedules</a>
+                <a href="/mainSchedules" class="button nav-button">Main Schedules</a>
+                <a href="/devicesettings" class="button nav-button nav-full">Device Settings</a>
+                <a href="/logs" class="button nav-button nav-full">View Logs</a>
+            </div>
+        </div>
 
-                <!-- Uptime -->
-                <div class="glass-panel sensor-card">
-                    <div class="sensor-card-header">
-                        <div class="sensor-card-icon uptime-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                        </div>
-                        <span class="sensor-card-label">Uptime</span>
-                    </div>
-                    <div class="sensor-card-body">
-                        <p class="sensor-value sensor-value-sm" id="val-uptime">--</p>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Temperature Chart -->
-            <section class="glass-panel chart-section">
-                <div class="section-header">
-                    <h2>Temperature History</h2>
-                    <div class="controls">
-                        <select id="time-range" class="glass-input">
-                            <option value="60">Last 1 Hour</option>
-                            <option value="720">Last 12 Hours</option>
-                            <option value="1440">Last 24 Hours</option>
-                            <option value="4320" selected>Last 3 Days</option>
-                            <option value="7200">Last 5 Days</option>
-                            <option value="10080">Last 7 Days</option>
-                            <option value="21600">Last 15 Days</option>
-                            <option value="43200">Last 30 Days</option>
-                            <option value="0">All Time</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="chart-container">
-                    <canvas id="tempChart"></canvas>
-                </div>
-            </section>
-
-            <!-- ESP32 Control Panels -->
-            <section class="glass-panel collapsible-section" id="panel-esp32">
-                <button type="button" class="collapsible-header" aria-expanded="false" aria-controls="content-esp32">
-                    <div class="collapsible-header-left">
-                        <span class="collapsible-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
-                        </span>
-                        <h2 class="collapsible-title">ESP32 Control Panels</h2>
-                    </div>
-                    <div class="collapsible-header-right">
-                        <span class="collapsible-chevron">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                        </span>
-                    </div>
-                </button>
-                <div class="collapsible-body" id="content-esp32">
-                    <div class="collapsible-content">
-                        <div class="external-links-grid">
-                            <a href="#" target="_blank" rel="noopener noreferrer" class="glass-link-btn" id="link-temp-sched">
-                                <span class="link-title">Temporary Schedules</span>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="link-icon"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
-                            </a>
-                            <a href="#" target="_blank" rel="noopener noreferrer" class="glass-link-btn" id="link-main-sched">
-                                <span class="link-title">Main Schedules</span>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="link-icon"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
-                            </a>
-                            <a href="#" target="_blank" rel="noopener noreferrer" class="glass-link-btn span-full" id="link-device-settings">
-                                <span class="link-title">Device Settings</span>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="link-icon"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
-                            </a>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- System Logs -->
-            <section class="glass-panel collapsible-section" id="panel-logs">
-                <button type="button" class="collapsible-header" aria-expanded="false" aria-controls="content-logs">
-                    <div class="collapsible-header-left">
-                        <span class="collapsible-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
-                        </span>
-                        <h2 class="collapsible-title">System Logs</h2>
-                    </div>
-                    <div class="collapsible-header-right">
-                        <span class="collapsible-chevron">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                        </span>
-                    </div>
-                </button>
-                <div class="collapsible-body" id="content-logs">
-                    <div class="collapsible-content">
-                        <div class="controls" style="margin-bottom: 1rem; width: 100%;">
-                            <input type="text" id="log-search" class="glass-input" placeholder="Search logs..." style="width: 100%; max-width: 320px;">
-                        </div>
-                        <div class="logs-container">
-                            <table class="logs-table">
-                                <thead>
-                                    <tr>
-                                        <th>Time</th>
-                                        <th>Message</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="logs-body">
-                                    <!-- Logs injected here via JS -->
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- System Settings -->
-            <section class="glass-panel collapsible-section" id="panel-settings">
-                <button type="button" class="collapsible-header" aria-expanded="false" aria-controls="content-settings">
-                    <div class="collapsible-header-left">
-                        <span class="collapsible-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
-                        </span>
-                        <h2 class="collapsible-title">System Settings</h2>
-                    </div>
-                    <div class="collapsible-header-right">
-                        <span id="email-status-badge" class="badge" style="padding: 4px 10px; border-radius: 99px; font-size: 0.75rem; font-weight: 700;">Loading...</span>
-                        <span class="collapsible-chevron">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                        </span>
-                    </div>
-                </button>
-                <div class="collapsible-body" id="content-settings">
-                    <div class="collapsible-content">
-                        <div class="settings-container">
-                            <!-- Master Enable / Disable Toggle -->
-                            <div class="setting-row">
-                                <div class="setting-info">
-                                    <h3>Email Notifications</h3>
-                                    <p>Enable or disable automated email alerts and reports from the collector.</p>
-                                </div>
-                                <div class="setting-control">
-                                    <label class="toggle-switch">
-                                        <input type="checkbox" id="email-toggle">
-                                        <span class="slider"></span>
-                                    </label>
-                                </div>
-                            </div>
-
-                            <!-- Email Notification Preferences -->
-                            <div id="email-options-container" style="border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 1.25rem;">
-                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem; flex-wrap: wrap; gap: 0.5rem;">
-                                    <div style="font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.8px;">
-                                        Notification Preferences
-                                    </div>
-                                    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-                                        <button type="button" class="glass-button" id="btn-mode-all" style="font-size: 0.78rem; padding: 0.4rem 0.85rem;">
-                                            All Emails
-                                        </button>
-                                        <button type="button" class="glass-button" id="btn-mode-alerts" style="font-size: 0.78rem; padding: 0.4rem 0.85rem;">
-                                            Alerts Only
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <!-- Option 1: Routine Status Checks -->
-                                <div class="setting-row" style="padding: 0.75rem 0; border-top: 1px solid rgba(255, 255, 255, 0.04); align-items: flex-start;">
-                                    <div class="setting-info" style="flex: 1;">
-                                        <h3 style="font-size: 0.95rem;">Routine Status Checks</h3>
-                                        <p>Periodic system telemetry &amp; temperature report.</p>
-                                        <div style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem; flex-wrap: wrap;">
-                                            <span style="font-size: 0.8rem; color: var(--text-secondary);">Frequency:</span>
-                                            <span style="font-size: 0.8rem; color: var(--text-secondary);">Every</span>
-                                            <input type="number" id="email-interval-minutes" class="glass-input" min="5" max="1440" step="5" value="90" style="width: 75px; padding: 0.25rem 0.5rem; font-size: 0.82rem; text-align: center; border-radius: 6px;">
-                                            <span style="font-size: 0.8rem; color: var(--text-secondary);">minutes</span>
-                                        </div>
-                                    </div>
-                                    <div class="setting-control" style="margin-top: 0.2rem;">
-                                        <label class="toggle-switch">
-                                            <input type="checkbox" id="email-chk-status">
-                                            <span class="slider"></span>
-                                        </label>
-                                    </div>
-                                </div>
-
-                                <!-- Option 2: Critical System Errors -->
-                                <div class="setting-row" style="padding: 0.75rem 0; border-top: 1px solid rgba(255, 255, 255, 0.04);">
-                                    <div class="setting-info">
-                                        <h3 style="font-size: 0.95rem;">Critical System Errors</h3>
-                                        <p>Immediate alerts for water/ambient sensor failures, RTC faults, and WiFi disconnects.</p>
-                                    </div>
-                                    <div class="setting-control">
-                                        <label class="toggle-switch">
-                                            <input type="checkbox" id="email-chk-errors">
-                                            <span class="slider"></span>
-                                        </label>
-                                    </div>
-                                </div>
-
-                                <!-- Option 3: ESP32 Connectivity Alerts -->
-                                <div class="setting-row" style="padding: 0.75rem 0; border-top: 1px solid rgba(255, 255, 255, 0.04);">
-                                    <div class="setting-info">
-                                        <h3 style="font-size: 0.95rem;">ESP32 Connectivity Alerts</h3>
-                                        <p>Alerts when ESP32 misses pings (goes offline) and when connection is restored.</p>
-                                    </div>
-                                    <div class="setting-control">
-                                        <label class="toggle-switch">
-                                            <input type="checkbox" id="email-chk-offline">
-                                            <span class="slider"></span>
-                                        </label>
-                                    </div>
-                                </div>
-
-                                <!-- SMTP Credentials & Configuration Form -->
-                                <div style="border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 1.25rem; margin-top: 0.5rem;">
-                                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.75rem;">
-                                        <div>
-                                            <div style="font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.8px;">
-                                                SMTP Server &amp; Account Configuration
-                                            </div>
-                                            <p style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 2px;">
-                                                Stored persistently in the local database.
-                                            </p>
-                                        </div>
-                                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                                            <button type="button" class="glass-button" id="test-email-btn" style="font-size: 0.82rem; padding: 0.4rem 0.9rem;">
-                                                <span id="test-email-text">Send Test Email</span>
-                                            </button>
-                                            <button type="button" class="glass-button" id="save-smtp-btn" style="font-size: 0.82rem; padding: 0.4rem 0.9rem; background: rgba(52, 211, 153, 0.2); border-color: var(--accent-green); color: var(--accent-green);">
-                                                Save Email Settings
-                                            </button>
-                                        </div>
-                                    </div>
-
-                                    <div id="test-email-msg" style="display: none; font-size: 0.82rem; padding: 0.6rem 0.85rem; border-radius: 8px; margin-bottom: 1rem; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08);"></div>
-
-                                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
-                                        <div>
-                                            <label style="display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.35rem;">
-                                                Sender Email Account
-                                            </label>
-                                            <input type="email" id="smtp-sender" class="glass-input" placeholder="e.g. aquarium.sender@gmail.com" style="width: 100%;">
-                                        </div>
-
-                                        <div>
-                                            <label style="display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.35rem;">
-                                                Sender App Password
-                                            </label>
-                                            <div style="display: flex; gap: 6px;">
-                                                <input type="password" id="smtp-password" class="glass-input" placeholder="Google App Password (16 chars)" style="width: 100%;">
-                                                <button type="button" id="toggle-password-btn" class="glass-button" style="padding: 0.45rem 0.75rem; font-size: 0.75rem;">Show</button>
-                                            </div>
-                                        </div>
-
-                                        <div>
-                                            <label style="display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.35rem;">
-                                                Recipient Email
-                                            </label>
-                                            <input type="email" id="smtp-recipient" class="glass-input" placeholder="e.g. your.email@gmail.com" style="width: 100%;">
-                                        </div>
-
-                                        <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 0.75rem;">
-                                            <div>
-                                                <label style="display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.35rem;">
-                                                    SMTP Host
-                                                </label>
-                                                <input type="text" id="smtp-host" class="glass-input" placeholder="smtp.gmail.com" style="width: 100%;">
-                                            </div>
-                                            <div>
-                                                <label style="display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.35rem;">
-                                                    Port
-                                                </label>
-                                                <input type="number" id="smtp-port" class="glass-input" placeholder="465" style="width: 100%;">
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Maintenance Mode -->
-            <section class="glass-panel collapsible-section" id="panel-maintenance">
-                <button type="button" class="collapsible-header" aria-expanded="false" aria-controls="content-maintenance">
-                    <div class="collapsible-header-left">
-                        <span class="collapsible-icon">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path></svg>
-                        </span>
-                        <h2 class="collapsible-title">Maintenance Mode</h2>
-                    </div>
-                    <div class="collapsible-header-right">
-                        <span id="maint-header-badge" class="badge" style="display: none; padding: 4px 10px; border-radius: 99px; font-size: 0.75rem; font-weight: 700; background: rgba(251, 146, 60, 0.15); color: var(--accent-orange); border: 1px solid var(--accent-orange);">Active</span>
-                        <span class="collapsible-chevron">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                        </span>
-                    </div>
-                </button>
-                <div class="collapsible-body" id="content-maintenance">
-                    <div class="collapsible-content">
-                        <div class="settings-container">
-                            <div class="setting-row">
-                                <div class="setting-info">
-                                    <h3>Pause System</h3>
-                                    <p>Pause ESP32 data collection and disable all alerts for a specified duration during maintenance.</p>
-                                    <p id="maintenance-status-text" style="color: #ffaa00; font-weight: bold; margin-top: 5px; display: none;">Maintenance active until <span id="maintenance-until-time">--:--</span></p>
-                                </div>
-                                <div class="setting-control" style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                                    <input type="number" id="maint-hours" class="glass-input" placeholder="Hrs" min="0" max="72" style="width: 80px;">
-                                    <input type="number" id="maint-minutes" class="glass-input" placeholder="Mins" min="0" max="59" style="width: 80px;">
-                                    <button id="start-maint-btn" class="glass-button">Start</button>
-                                    <button id="stop-maint-btn" class="glass-button" style="display: none; background: rgba(255, 50, 50, 0.2);">Stop</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </section>
-        </main>
-        
-        <footer class="footer">
-            <p>Smart Aquarium Collector Dashboard &bull; Last updated: <span id="last-updated">--</span></p>
-        </footer>
+        <div class="footer">
+            Smart Aquarium Control &bull; Local LAN Dashboard
+        </div>
     </div>
 
-    <!-- Custom JS -->
-    <script src="/static/app.js?v=20.8.0"></script>
+    <div id="toast"></div>
+    <script src="/static/app.js?v=20.10.10"></script>
 </body>
 </html>
