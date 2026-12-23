@@ -5,6 +5,7 @@
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
 #include <WiFiUdp.h>
+#define ARDUINOJSON_POOL_CAPACITY 16  // Keep variant pools small so StaticJsonAllocator<512/1024> never OOMs
 #include <ArduinoJson.h>
 #include <EEPROM.h>
 #include <esp_task_wdt.h>
@@ -27,8 +28,8 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.10.0"
-#define FIRMWARE_DATE "21/12/2026"
+#define FIRMWARE_VERSION "V20.10.1"
+#define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
@@ -2828,7 +2829,8 @@ esp_err_t handleEditSchedule(httpd_req_t* req) {
     JsonDocument doc(&jsonAlloc);
     DeserializationError error = deserializeJson(doc, body);
     if (!error) {
-      if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime")) {
+      if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") ||
+          doc["id"].isNull() || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
         return httpdSend(req, 400, "application/json", "{\"error\":\"Missing fields\"}");
       }
 
@@ -3401,7 +3403,7 @@ esp_err_t handleEmailConfigPage(httpd_req_t* req) {
 }
 
 esp_err_t handleGetEmailConfig(httpd_req_t* req) {
-  StaticJsonAllocator<512> jsonAlloc;
+  StaticJsonAllocator<1024> jsonAlloc;
   JsonDocument doc(&jsonAlloc);
   doc["enabled"] = emailConfig.enabled;
   doc["senderAccount"] = emailConfig.senderAccount;
@@ -3494,7 +3496,7 @@ esp_err_t handleAutoRebootConfigPage(httpd_req_t* req) {
 
 esp_err_t handleGetAutoRebootConfig(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
-  StaticJsonAllocator<512> jsonAlloc;
+  StaticJsonAllocator<1024> jsonAlloc;
   JsonDocument doc(&jsonAlloc);
   doc["enabled"] = autoRebootConfig.enabled;
   doc["hour"] = autoRebootConfig.hour;
@@ -3596,7 +3598,7 @@ esp_err_t handleSaveIpAllowlist(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
   char body[1024];
   if (httpdReadBody(req, body, sizeof(body))) {
-    StaticJsonAllocator<1024> jsonAlloc;
+    StaticJsonAllocator<2048> jsonAlloc;
     JsonDocument doc(&jsonAlloc);
     DeserializationError error = deserializeJson(doc, body);
     if (!error && doc.is<JsonArray>()) {
