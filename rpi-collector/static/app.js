@@ -2,6 +2,109 @@ let tempChart = null;
 let relayStates = { 1: false, 2: false, 3: false };
 let _dayBoundaries = [];
 let _showDayLines = false;
+let _lastActiveErrors = 0;
+let _lastAckErrors = 0;
+let _errorPollTimer = null;
+
+function renderErrors(activeErrors, ackErrors) {
+    _lastActiveErrors = activeErrors || 0;
+    _lastAckErrors = ackErrors || 0;
+
+    // Update sensor error highlights if water/ambient sensor errors exist
+    const wCard = document.querySelector('.temperature-item.internal');
+    const aCard = document.querySelector('.temperature-item.external');
+    const wEl = document.getElementById('val-water');
+    const aEl = document.getElementById('val-ambient');
+    if (wCard && wEl) {
+        const wErr = ((_lastActiveErrors & 4) !== 0) || ((_lastAckErrors & 4) !== 0);
+        wCard.classList.toggle('error-state', wErr);
+        if (wErr) wEl.textContent = 'Error';
+    }
+    if (aCard && aEl) {
+        const aErr = ((_lastActiveErrors & 8) !== 0) || ((_lastAckErrors & 8) !== 0);
+        aCard.classList.toggle('error-state', aErr);
+        if (aErr) aEl.textContent = 'Error';
+    }
+
+    const sec = document.getElementById('errorSection');
+    if (!sec) return;
+    if (_lastActiveErrors === 0 && _lastAckErrors === 0) {
+        sec.classList.add('hidden');
+        sec.innerHTML = '';
+        return;
+    }
+
+    const errorDefs = [
+        [1,  'WiFi Disconnected', 'WiFi Disconnected'],
+        [2,  'Time Sync Failed', 'Time Sync Failed'],
+        [4,  'Water Temperature Sensor Failed', 'Water Temperature Sensor Failed'],
+        [8,  'Ambient Temperature Sensor Failed', 'Ambient Temperature Sensor Failed'],
+        [16, 'External RTC (DS1307) Not Found — Check I2C wiring', 'External RTC (DS1307) Not Found']
+    ];
+
+    let html = '';
+    if (_lastActiveErrors > 0) {
+        html += '<h3>System Errors Detected</h3>';
+        let knownMask = 0;
+        errorDefs.forEach(([bit, label]) => {
+            knownMask |= bit;
+            if (_lastActiveErrors & bit) {
+                html += `<p class="error-row"><span>${label}</span><button class="button dismiss-btn" onclick="clearError(${bit})">Dismiss</button></p>`;
+            }
+        });
+        const unknownAct = _lastActiveErrors & ~knownMask;
+        if (unknownAct) {
+            html += `<p class="error-row"><span>Unknown System Error (Code: ${unknownAct})</span><button class="button dismiss-btn" onclick="clearError(${unknownAct})">Dismiss</button></p>`;
+        }
+        html += '<button class="button dismiss-btn dismiss-all" onclick="clearError(\'all\')">Dismiss All</button>';
+    }
+    if (_lastAckErrors > 0) {
+        html += `<h3 style="margin-top:${_lastActiveErrors > 0 ? '20px' : '0'};">Acknowledged Errors</h3>`;
+        let knownMask = 0;
+        errorDefs.forEach(([bit, , ackLabel]) => {
+            knownMask |= bit;
+            if (_lastAckErrors & bit) {
+                html += `<p class="error-row" style="opacity:0.75;"><span>${ackLabel}</span></p>`;
+            }
+        });
+        const unknownAck = _lastAckErrors & ~knownMask;
+        if (unknownAck) {
+            html += `<p class="error-row" style="opacity:0.75;"><span>Unknown System Error (Code: ${unknownAck})</span></p>`;
+        }
+    }
+
+    sec.innerHTML = html;
+    sec.classList.toggle('acknowledged-only', _lastActiveErrors === 0 && _lastAckErrors > 0);
+    sec.classList.remove('hidden');
+}
+
+async function pollLocalErrorStatus() {
+    if (document.hidden) return;
+    try {
+        const d = await apiJson('/api/errors/status');
+        const nextAct = d.active_errors || 0;
+        const nextAck = d.acknowledged_errors || 0;
+        if (nextAct !== _lastActiveErrors || nextAck !== _lastAckErrors) {
+            renderErrors(nextAct, nextAck);
+            // Refresh live temperatures if sensor error state changed
+            if ((nextAct & 12) !== (_lastActiveErrors & 12)) {
+                loadLiveStatus();
+            }
+        }
+    } catch (e) {}
+}
+
+function startLocalErrorPoll() {
+    if (_errorPollTimer || document.hidden) return;
+    _errorPollTimer = setInterval(pollLocalErrorStatus, 10000);
+}
+
+function stopLocalErrorPoll() {
+    if (_errorPollTimer) {
+        clearInterval(_errorPollTimer);
+        _errorPollTimer = null;
+    }
+}
 
 Chart.register({
     id: 'dayBoundaryLines',
@@ -94,14 +197,7 @@ async function loadLiveStatus() {
             }
         });
 
-        const errBanner = document.getElementById('error-banner');
-        if (d.active_errors && d.active_errors > 0) {
-            document.getElementById('error-text').textContent =
-                'Active ESP32 Error Code: ' + d.active_errors;
-            errBanner.classList.remove('hidden');
-        } else {
-            errBanner.classList.add('hidden');
-        }
+        renderErrors(d.active_errors || 0, d.acknowledged_errors || 0);
     } catch (err) {
         dot.className = 'dot offline';
         txt.textContent = 'ESP32 Offline';
@@ -153,13 +249,21 @@ function _stopUptimeTick() {
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         _stopUptimeTick();
-    } else if (_uptimeBaseSec !== null) {
-        _tickUptime();
-        if (!_uptimeTimer) _uptimeTimer = setInterval(_tickUptime, 1000);
+        stopLocalErrorPoll();
+    } else {
+        if (_uptimeBaseSec !== null) {
+            _tickUptime();
+            if (!_uptimeTimer) _uptimeTimer = setInterval(_tickUptime, 1000);
+        }
+        pollLocalErrorStatus();
+        startLocalErrorPoll();
     }
 });
 
-window.addEventListener('pagehide', _stopUptimeTick);
+window.addEventListener('pagehide', () => {
+    _stopUptimeTick();
+    stopLocalErrorPoll();
+});
 
 async function loadHealthSummary() {
     try {
@@ -241,17 +345,17 @@ async function toggleFeeding() {
     }
 }
 
-async function clearErrors() {
+async function clearError(errId) {
     try {
         await apiJson('/api/esp32/error/clear', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ clearAll: true })
+            body: JSON.stringify({ error_id: errId })
         });
         await loadLiveStatus();
-        showToast('Errors cleared', 'success');
+        showToast(errId === 'all' ? 'All errors dismissed' : 'Error dismissed', 'success');
     } catch (err) {
-        showToast('Failed to clear errors: ' + err.message, 'error');
+        showToast('Failed to dismiss error: ' + err.message, 'error');
     }
 }
 
@@ -410,4 +514,7 @@ async function loadChart() {
     } catch (e) {}
 }
 
-document.addEventListener('DOMContentLoaded', loadDashboard);
+document.addEventListener('DOMContentLoaded', () => {
+    loadDashboard();
+    startLocalErrorPoll();
+});

@@ -553,33 +553,46 @@ const char tempctrl[] PROGMEM = R"html(
             </div>
         </div>
 
-        <div class="calibration-section">
-            <h3>Sensor Control</h3>
+        <div class="raw-data-section">
+            <h3>Sensor Enable / Disable</h3>
             <div class="calibration-note">
-                Enable or disable individual sensors (to suppress errors when a sensor is disconnected) and adjust calibration offsets to match a reference thermometer (-10.00°C to +10.00°C).
+                Changes save automatically when toggled. Disable a disconnected sensor to suppress sensor fault alerts.
+            </div>
+            <div class="calibration-grid">
+                <div class="calibration-item">
+                    <div class="toggle-row" style="margin-bottom:0;">
+                        <input type="checkbox" id="internal-enabled" checked>
+                        <label for="internal-enabled">Enable Water Sensor</label>
+                    </div>
+                </div>
+                <div class="calibration-item">
+                    <div class="toggle-row" style="margin-bottom:0;">
+                        <input type="checkbox" id="external-enabled" checked>
+                        <label for="external-enabled">Enable Ambient Sensor</label>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="calibration-section">
+            <h3>Calibration Settings</h3>
+            <div class="calibration-note">
+                Adjust calibration offsets to match a reference thermometer (-10.00°C to +10.00°C).
             </div>
             
             <div class="calibration-grid">
                 <div class="calibration-item">
-                    <div class="toggle-row">
-                        <input type="checkbox" id="internal-enabled" checked>
-                        <label for="internal-enabled">Enable Water Sensor</label>
-                    </div>
                     <label for="internal-calibration">Water Sensor Offset (°C):</label>
                     <input type="number" id="internal-calibration" min="-10" max="10" step="0.01" value="0.00">
                 </div>
                 <div class="calibration-item">
-                    <div class="toggle-row">
-                        <input type="checkbox" id="external-enabled" checked>
-                        <label for="external-enabled">Enable Ambient Sensor</label>
-                    </div>
                     <label for="external-calibration">Ambient Sensor Offset (°C):</label>
                     <input type="number" id="external-calibration" min="-10" max="10" step="0.01" value="0.00">
                 </div>
             </div>
             
             <div class="temp-buttons">
-                <button class="calibration-save-button" id="save-calibration-settings" onclick="saveCalibrationSettings()">Save Sensor Settings</button>
+                <button class="calibration-save-button" id="save-calibration-settings" onclick="saveCalibrationSettings()">Save Calibration</button>
             </div>
         </div>
     </div>
@@ -644,14 +657,10 @@ const char tempctrl[] PROGMEM = R"html(
         function checkForCalibrationChanges() {
             const currentInternal = parseFloat(document.getElementById('internal-calibration').value);
             const currentExternal = parseFloat(document.getElementById('external-calibration').value);
-            const currentIntEn = document.getElementById('internal-enabled').checked;
-            const currentExtEn = document.getElementById('external-enabled').checked;
             
             const hasChanges = (
                 Math.abs(currentInternal - lastSavedCalibration.internalOffset) > 0.001 ||
-                Math.abs(currentExternal - lastSavedCalibration.externalOffset) > 0.001 ||
-                currentIntEn !== lastSavedCalibration.internalEnabled ||
-                currentExtEn !== lastSavedCalibration.externalEnabled
+                Math.abs(currentExternal - lastSavedCalibration.externalOffset) > 0.001
             );
             
             userChangedCalibration = hasChanges;
@@ -668,8 +677,40 @@ const char tempctrl[] PROGMEM = R"html(
                 calibrationSection.classList.add('changed-indicator');
             } else {
                 saveButton.classList.remove('changes-pending');
-                saveButton.textContent = 'Save Sensor Settings';
+                saveButton.textContent = 'Save Calibration';
                 calibrationSection.classList.remove('changed-indicator');
+            }
+        }
+
+        async function autoSaveSensorToggle(cb) {
+            const internalEnabled = document.getElementById('internal-enabled').checked;
+            const externalEnabled = document.getElementById('external-enabled').checked;
+            const settings = {
+                internalOffset: lastSavedCalibration.internalOffset ?? 0,
+                externalOffset: lastSavedCalibration.externalOffset ?? 0,
+                internalEnabled: internalEnabled,
+                externalEnabled: externalEnabled
+            };
+            try {
+                const res = await fetch('/calibration/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(settings)
+                });
+                if (!res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    throw new Error(data.error || 'Server error');
+                }
+                lastSavedCalibration.internalEnabled = internalEnabled;
+                lastSavedCalibration.externalEnabled = externalEnabled;
+                currentInternalEnabled = internalEnabled;
+                currentExternalEnabled = externalEnabled;
+                updateRawDisplayState();
+                showToast('Sensor status updated!', 'success');
+                loadRawSensorData();
+            } catch (err) {
+                cb.checked = !cb.checked;
+                showToast('Failed to update sensor status: ' + err.message, 'error');
             }
         }
 
@@ -776,8 +817,8 @@ const char tempctrl[] PROGMEM = R"html(
         
         document.getElementById('internal-calibration').addEventListener('input', checkForCalibrationChanges);
         document.getElementById('external-calibration').addEventListener('input', checkForCalibrationChanges);
-        document.getElementById('internal-enabled').addEventListener('change', checkForCalibrationChanges);
-        document.getElementById('external-enabled').addEventListener('change', checkForCalibrationChanges);
+        document.getElementById('internal-enabled').addEventListener('change', function() { autoSaveSensorToggle(this); });
+        document.getElementById('external-enabled').addEventListener('change', function() { autoSaveSensorToggle(this); });
 
         // Initialize everything
         loadCalibrationSettings();

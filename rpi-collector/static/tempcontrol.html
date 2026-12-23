@@ -17,7 +17,7 @@
             </div>
             <div class="header-controls">
                 <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
-                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
             </div>
         </div>
     </header>
@@ -40,35 +40,55 @@
         </div>
 
         <div class="card">
-            <h3>Calibration Settings</h3>
+            <h3>Sensor Enable / Disable</h3>
+            <p style="font-size:0.88rem; color:var(--text-light); margin-bottom:12px;">
+                Changes are saved automatically when toggled. Disabling a disconnected sensor suppresses sensor fault alerts.
+            </p>
             <div class="checkbox-row">
-                <input type="checkbox" id="intEnabled">
+                <input type="checkbox" id="intEnabled" onchange="onSensorToggle(this)">
                 <label for="intEnabled" style="margin:0;">Enable Water Sensor</label>
             </div>
+            <div class="checkbox-row" style="margin-bottom:0;">
+                <input type="checkbox" id="extEnabled" onchange="onSensorToggle(this)">
+                <label for="extEnabled" style="margin:0;">Enable Ambient Sensor</label>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>Calibration Settings</h3>
             <div class="form-group">
                 <label for="intOffset">Water Offset (°C)</label>
-                <input type="number" step="0.1" id="intOffset">
-            </div>
-            <div class="checkbox-row">
-                <input type="checkbox" id="extEnabled">
-                <label for="extEnabled" style="margin:0;">Enable Ambient Sensor</label>
+                <input type="number" step="0.01" min="-10" max="10" id="intOffset">
             </div>
             <div class="form-group">
                 <label for="extOffset">Ambient Offset (°C)</label>
-                <input type="number" step="0.1" id="extOffset">
+                <input type="number" step="0.01" min="-10" max="10" id="extOffset">
             </div>
-            <button class="btn" onclick="saveCal()">Save Calibration</button>
+            <button class="btn" onclick="saveOffsets()">Save Calibration</button>
         </div>
     </div>
     <div id="toast"></div>
     <script>
+        let savedState = {
+            internalEnabled: true,
+            externalEnabled: true,
+            internalOffset: 0,
+            externalOffset: 0
+        };
+
         async function loadSettings() {
             try {
                 const d = await apiJson('/api/esp32/calibration/settings');
-                document.getElementById('intEnabled').checked = !!d.internalEnabled;
-                document.getElementById('extEnabled').checked = !!d.externalEnabled;
-                document.getElementById('intOffset').value = d.internalOffset ?? 0;
-                document.getElementById('extOffset').value = d.externalOffset ?? 0;
+                savedState = {
+                    internalEnabled: d.internalEnabled !== undefined ? !!d.internalEnabled : true,
+                    externalEnabled: d.externalEnabled !== undefined ? !!d.externalEnabled : true,
+                    internalOffset: Number(d.internalOffset ?? 0),
+                    externalOffset: Number(d.externalOffset ?? 0)
+                };
+                document.getElementById('intEnabled').checked = savedState.internalEnabled;
+                document.getElementById('extEnabled').checked = savedState.externalEnabled;
+                document.getElementById('intOffset').value = savedState.internalOffset.toFixed(2);
+                document.getElementById('extOffset').value = savedState.externalOffset.toFixed(2);
             } catch (err) {
                 showToast('Failed to load calibration: ' + err.message, 'error');
             }
@@ -77,37 +97,83 @@
         async function loadRaw() {
             try {
                 const d = await apiJson('/api/esp32/temperature/raw');
-                document.getElementById('waterRaw').textContent =
-                    (d.internalRaw !== undefined ? Number(d.internalRaw).toFixed(2) : '--') + ' / ' +
-                    (d.internalCalibrated !== undefined ? Number(d.internalCalibrated).toFixed(2) : '--') + '°C';
-                document.getElementById('extRaw').textContent =
-                    (d.externalRaw !== undefined ? Number(d.externalRaw).toFixed(2) : '--') + ' / ' +
-                    (d.externalCalibrated !== undefined ? Number(d.externalCalibrated).toFixed(2) : '--') + '°C';
+                const intEn = d.internalEnabled !== undefined ? !!d.internalEnabled : savedState.internalEnabled;
+                const extEn = d.externalEnabled !== undefined ? !!d.externalEnabled : savedState.externalEnabled;
+
+                if (!intEn) {
+                    document.getElementById('waterRaw').textContent = 'Disabled';
+                } else {
+                    const raw = Number(d.internalRaw ?? 0);
+                    const cal = raw + savedState.internalOffset;
+                    document.getElementById('waterRaw').textContent = raw.toFixed(2) + ' / ' + cal.toFixed(2) + '°C';
+                }
+
+                if (!extEn) {
+                    document.getElementById('extRaw').textContent = 'Disabled';
+                } else {
+                    const raw = Number(d.externalRaw ?? 0);
+                    const cal = raw + savedState.externalOffset;
+                    document.getElementById('extRaw').textContent = raw.toFixed(2) + ' / ' + cal.toFixed(2) + '°C';
+                }
             } catch (err) {
                 showToast('Failed to load raw temps: ' + err.message, 'error');
             }
         }
 
-        async function saveCal() {
+        async function onSensorToggle(cb) {
+            const nextPayload = {
+                internalEnabled: document.getElementById('intEnabled').checked,
+                externalEnabled: document.getElementById('extEnabled').checked,
+                internalOffset: savedState.internalOffset,
+                externalOffset: savedState.externalOffset
+            };
             try {
                 await apiJson('/api/esp32/calibration/save', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        internalEnabled: document.getElementById('intEnabled').checked,
-                        externalEnabled: document.getElementById('extEnabled').checked,
-                        internalOffset: parseFloat(document.getElementById('intOffset').value || '0'),
-                        externalOffset: parseFloat(document.getElementById('extOffset').value || '0')
-                    })
+                    body: JSON.stringify(nextPayload)
                 });
-                showToast('Calibration saved', 'success');
+                savedState.internalEnabled = nextPayload.internalEnabled;
+                savedState.externalEnabled = nextPayload.externalEnabled;
+                showToast('Sensor status updated', 'success');
+                loadRaw();
+            } catch (err) {
+                cb.checked = !cb.checked;
+                showToast('Failed to update sensor status: ' + err.message, 'error');
+            }
+        }
+
+        async function saveOffsets() {
+            const intOff = parseFloat(document.getElementById('intOffset').value || '0');
+            const extOff = parseFloat(document.getElementById('extOffset').value || '0');
+            if (isNaN(intOff) || isNaN(extOff) || intOff < -10 || intOff > 10 || extOff < -10 || extOff > 10) {
+                return showToast('Calibration offsets must be between -10°C and +10°C', 'error');
+            }
+            const nextPayload = {
+                internalEnabled: savedState.internalEnabled,
+                externalEnabled: savedState.externalEnabled,
+                internalOffset: intOff,
+                externalOffset: extOff
+            };
+            try {
+                await apiJson('/api/esp32/calibration/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(nextPayload)
+                });
+                savedState.internalOffset = intOff;
+                savedState.externalOffset = extOff;
+                showToast('Calibration offsets saved', 'success');
                 loadRaw();
             } catch (err) {
                 showToast('Failed to save: ' + err.message, 'error');
             }
         }
 
-        document.addEventListener('DOMContentLoaded', () => { loadSettings(); loadRaw(); });
+        document.addEventListener('DOMContentLoaded', async () => {
+            await loadSettings();
+            await loadRaw();
+        });
     </script>
 </body>
 </html>

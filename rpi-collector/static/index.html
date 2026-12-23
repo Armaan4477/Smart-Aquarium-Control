@@ -5,11 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.4"></script>
+    <script src="/static/theme.js?v=20.10.5"></script>
     <script src="/static/vendor/chart.js"></script>
     <script src="/static/vendor/moment.min.js"></script>
     <script src="/static/vendor/chartjs-adapter-moment.min.js"></script>
-    <link rel="stylesheet" href="/static/style.css?v=20.10.4">
+    <link rel="stylesheet" href="/static/style.css?v=20.10.5">
 </head>
 <body>
     <header>
@@ -30,10 +30,7 @@
     </header>
 
     <div class="container">
-        <div id="error-banner" class="error-banner hidden">
-            <span id="error-text">System Error Active</span>
-            <button class="btn btn-danger btn-sm" onclick="clearErrors()">Clear Errors</button>
-        </div>
+        <div id="errorSection" class="hidden"></div>
 
         <!-- 1. Temperature -->
         <div class="card">
@@ -130,6 +127,6 @@
     </div>
 
     <div id="toast"></div>
-    <script src="/static/app.js?v=20.10.4"></script>
+    <script src="/static/app.js?v=20.10.5"></script>
 </body>
 </html>

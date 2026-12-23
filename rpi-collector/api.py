@@ -255,7 +255,28 @@ def esp32_feeding_mode():
 
 @app.post("/api/esp32/error/clear")
 def esp32_error_clear():
-    return _esp32_forward("/error/clear", "POST")
+    resp, code = None, 502
+    res = _esp32_forward("/api/errors/clear", "POST")
+    if isinstance(res, tuple):
+        resp, code = res
+    else:
+        resp, code = res, 200
+    if code == 200:
+        try:
+            collector._poll_status()
+        except Exception as e:
+            log.warning("Post-clear status refresh failed: %s", e)
+    return resp, code
+
+
+@app.get("/api/errors/status")
+def get_cached_error_status():
+    """Return latest error & acknowledgement bitmasks cached locally by collector.py (zero ESP32 hit)."""
+    return jsonify({
+        "active_errors": collector.latest_error_state.get("active_errors", 0),
+        "acknowledged_errors": collector.latest_error_state.get("acknowledged_errors", 0),
+        "is_offline": collector.uptime_state.get("is_offline", False),
+    })
 
 
 @app.get("/api/esp32/schedules")
