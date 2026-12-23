@@ -106,10 +106,11 @@ static StackType_t sensorTaskStack[8192];
 static StackType_t controlTaskStack[10240];
 
 // --- Fixed-Buffer Allocator for ArduinoJson v7 (Zero Heap) ---
-template <size_t N>
+template<size_t N>
 class StaticJsonAllocator : public ArduinoJson::Allocator {
- public:
-  StaticJsonAllocator() : offset_(0), lastBlock_(nullptr), lastOffset_(0) {}
+public:
+  StaticJsonAllocator()
+    : offset_(0), lastBlock_(nullptr), lastOffset_(0) {}
 
   void reset() {
     offset_ = 0;
@@ -171,7 +172,7 @@ class StaticJsonAllocator : public ArduinoJson::Allocator {
     return newPtr;
   }
 
- private:
+private:
   alignas(8) uint8_t buf_[N];
   size_t offset_;
   void* lastBlock_;
@@ -2159,13 +2160,13 @@ bool checkAuthentication(httpd_req_t* req) {
   }
 
   char authHdr[144];
-  if (httpd_req_get_hdr_value_str(req, "Authorization", authHdr, sizeof(authHdr)) == ESP_OK &&
-      strncmp(authHdr, "Basic ", 6) == 0) {
+  if (httpd_req_get_hdr_value_str(req, "Authorization", authHdr, sizeof(authHdr)) == ESP_OK && strncmp(authHdr, "Basic ", 6) == 0) {
     unsigned char decoded[96];
     size_t decodedLen = 0;
     const char* b64 = authHdr + 6;
     if (mbedtls_base64_decode(decoded, sizeof(decoded) - 1, &decodedLen,
-                              (const unsigned char*)b64, strlen(b64)) == 0) {
+                              (const unsigned char*)b64, strlen(b64))
+        == 0) {
       decoded[decodedLen] = '\0';
       char expected[72];
       snprintf(expected, sizeof(expected), "%s:%s", authConfig.username, authConfig.password);
@@ -2846,8 +2847,7 @@ esp_err_t handleEditSchedule(httpd_req_t* req) {
     JsonDocument doc(&jsonAlloc);
     DeserializationError error = deserializeJson(doc, body);
     if (!error) {
-      if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") ||
-          doc["id"].isNull() || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
+      if (!doc.containsKey("id") || !doc.containsKey("relay") || !doc.containsKey("onTime") || !doc.containsKey("offTime") || doc["id"].isNull() || doc["relay"].isNull() || doc["onTime"].isNull() || doc["offTime"].isNull()) {
         return httpdSend(req, 400, "application/json", "{\"error\":\"Missing fields\"}");
       }
 
