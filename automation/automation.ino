@@ -28,7 +28,7 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.0.1"
+#define FIRMWARE_VERSION "V21.0.2"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -4173,7 +4173,8 @@ esp_err_t handleApiWebUiOverride(httpd_req_t* req) {
   } else {
     manualWebUiEnabled = false;
     manualWebUiExpireMs = 0;
-    if (dockerConnected && WiFi.status() == WL_CONNECTED && mainWebServerRunning) {
+    bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+    if (dockerConnected && !apActive && WiFi.status() == WL_CONNECTED && mainWebServerRunning) {
       stopMainWebServer();
     }
     storeLogEntry("Port 80 WebUI override disabled");
@@ -4310,8 +4311,9 @@ void stopMainWebServer() {
 }
 
 void updateMainWebServerLifecycle() {
-  // Always keep Port 80 up when Docker integration is disabled or in AP/disconnected setup mode
-  if (!dockerConfig.enabled || WiFi.status() != WL_CONNECTED) {
+  // Always keep Port 80 up when Docker integration is disabled, AP is active, or Wi-Fi is disconnected
+  bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+  if (!dockerConfig.enabled || apActive || WiFi.status() != WL_CONNECTED) {
     if (!mainWebServerRunning) startMainWebServer();
     return;
   }
@@ -4575,9 +4577,10 @@ void setup() {
     }
   }
 
-  // Start Port 80 immediately only if Docker integration is disabled or in AP/disconnected setup mode;
+  // Start Port 80 immediately if Docker integration is disabled, AP is active, or Wi-Fi is disconnected;
   // otherwise wait up to 90s (3 x 30s ping) for the Docker collector before starting Port 80.
-  if (!dockerConfig.enabled || WiFi.status() != WL_CONNECTED) {
+  bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+  if (!dockerConfig.enabled || apActive || WiFi.status() != WL_CONNECTED) {
     startMainWebServer();
   }
 

@@ -417,9 +417,67 @@ def esp32_reset():
     return _esp32_forward("/api/reset", "POST")
 
 
+_ota_progress = {"active": False, "percent": 0, "sent": 0, "total": 0}
+
+
+@app.get("/api/esp32/ota_progress")
+def esp32_ota_progress():
+    return jsonify(_ota_progress)
+
+
 @app.post("/api/esp32/update")
 def esp32_ota_update():
-    return _esp32_forward("/update", "POST", timeout=120)
+    if "update" not in request.files:
+        return jsonify({"error": "No firmware file provided"}), 400
+    f = request.files["update"]
+    data = f.read()
+    filename = f.filename or "firmware.bin"
+    boundary = "----AquariumOtaBoundary7f3a9c"
+    header = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="update"; filename="{filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8")
+    footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    total_len = len(header) + len(data) + len(footer)
+
+    _ota_progress["active"] = True
+    _ota_progress["percent"] = 0
+    _ota_progress["sent"] = 0
+    _ota_progress["total"] = total_len
+
+    def gen():
+        yield header
+        sent = len(header)
+        chunk_size = 16384
+        for offset in range(0, len(data), chunk_size):
+            chunk = data[offset:offset + chunk_size]
+            yield chunk
+            sent += len(chunk)
+            _ota_progress["sent"] = sent
+            _ota_progress["percent"] = min(99, int((sent * 100) / total_len))
+        yield footer
+        _ota_progress["sent"] = total_len
+        _ota_progress["percent"] = 100
+
+    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/update"
+    try:
+        resp = requests.post(
+            url,
+            params=request.args,
+            data=gen(),
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(total_len),
+            },
+            timeout=120,
+        )
+        return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "text/plain"))
+    except requests.exceptions.RequestException as e:
+        log.error("ESP32 OTA error: %s", e)
+        return jsonify({"error": "ESP32 unreachable or timed out"}), 502
+    finally:
+        _ota_progress["active"] = False
 
 
 @app.get("/api/esp32/logs")

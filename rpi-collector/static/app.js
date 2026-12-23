@@ -108,17 +108,58 @@ async function loadLiveStatus() {
     }
 }
 
+let _uptimeBaseSec = null;
+let _uptimeSyncedAt = 0;
+let _uptimeTimer = null;
+
 function formatUptime(totalSec) {
     if (totalSec === null || totalSec === undefined) return '--';
-    const d = Math.floor(totalSec / 86400);
-    const h = Math.floor((totalSec % 86400) / 3600);
-    const m = Math.floor((totalSec % 3600) / 60);
-    const s = totalSec % 60;
-    if (d > 0) return `${d}d ${h}h ${m}m`;
-    if (h > 0) return `${h}h ${m}m`;
+    const sec = Math.max(0, Math.floor(totalSec));
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (d > 0) return `${d}d ${h}h ${m}m ${s}s`;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
     if (m > 0) return `${m}m ${s}s`;
     return `${s}s`;
 }
+
+function _tickUptime() {
+    if (document.hidden || _uptimeBaseSec === null) return;
+    const upEl = document.getElementById('val-uptime');
+    if (upEl) {
+        const elapsed = Math.floor((Date.now() - _uptimeSyncedAt) / 1000);
+        upEl.textContent = formatUptime(_uptimeBaseSec + elapsed);
+    }
+}
+
+function _startUptimeTick(baseSec) {
+    _uptimeBaseSec = baseSec;
+    _uptimeSyncedAt = Date.now();
+    _tickUptime();
+    if (!_uptimeTimer && !document.hidden) {
+        _uptimeTimer = setInterval(_tickUptime, 1000);
+    }
+}
+
+function _stopUptimeTick() {
+    if (_uptimeTimer) {
+        clearInterval(_uptimeTimer);
+        _uptimeTimer = null;
+    }
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        _stopUptimeTick();
+    } else if (_uptimeBaseSec !== null) {
+        _tickUptime();
+        if (!_uptimeTimer) _uptimeTimer = setInterval(_tickUptime, 1000);
+    }
+});
+
+window.addEventListener('pagehide', _stopUptimeTick);
 
 async function loadHealthSummary() {
     try {
@@ -128,15 +169,20 @@ async function loadHealthSummary() {
         const upEl = document.getElementById('val-uptime');
         if (upEl) {
             if (h.uptime_pending) {
+                _stopUptimeTick();
+                _uptimeBaseSec = null;
                 upEl.textContent = 'Pending...';
             } else if (h.is_offline) {
+                _stopUptimeTick();
+                _uptimeBaseSec = null;
                 upEl.textContent = 'Offline';
             } else if (h.uptime_seconds !== undefined) {
-                upEl.textContent = formatUptime(h.uptime_seconds);
+                _startUptimeTick(h.uptime_seconds);
             } else {
                 const rel = await apiJson('/relays/latest').catch(() => null);
                 const sec = rel ? ((rel.uptime_days || 0) * 86400 + (rel.uptime_seconds || 0)) : null;
-                upEl.textContent = formatUptime(sec);
+                if (sec !== null) _startUptimeTick(sec);
+                else upEl.textContent = '--';
             }
         }
     } catch (e) {}
