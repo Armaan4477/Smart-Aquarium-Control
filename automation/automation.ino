@@ -1108,6 +1108,42 @@ inline uint8_t oledContrastForPercent(uint8_t pct) {
   return (uint8_t)((clamped * 255) / 100);
 }
 
+inline uint8_t resolveOledLayout(uint8_t sensorMode, bool intEn, bool extEn) {
+  if (sensorMode == 1) return 1;
+  if (sensorMode == 2) return 2;
+  if (sensorMode == 0 && (intEn != extEn)) return intEn ? 1 : 2;
+  return 3;
+}
+
+inline void computeOledSlotRender(bool enabled, float temp, bool activeErr, bool ackErr, bool blinkState,
+                                  uint8_t* modeOut, bool* blinkOut, char* tempStrOut) {
+  if (!enabled) {
+    *modeOut = 0;  // OFF
+    *blinkOut = false;
+    tempStrOut[0] = '\0';
+  } else if (activeErr) {
+    *modeOut = 1;  // E / ERR
+    *blinkOut = blinkState;
+    tempStrOut[0] = '\0';
+  } else if (ackErr) {
+    *modeOut = 2;  // --
+    *blinkOut = false;
+    tempStrOut[0] = '\0';
+  } else {
+    *modeOut = 3;  // 1-decimal formatted temperature
+    *blinkOut = false;
+    dtostrf(temp, 4, 1, tempStrOut);
+  }
+}
+
+inline bool oledSlotRenderChanged(uint8_t modeA, bool blinkA, const char* strA,
+                                  uint8_t modeB, bool blinkB, const char* strB) {
+  if (modeA != modeB) return true;
+  if (modeA == 1) return blinkA != blinkB;
+  if (modeA == 3) return strcmp(strA, strB) != 0;
+  return false;
+}
+
 void updateOLED(bool forceRedraw) {
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1117,109 +1153,151 @@ void updateOLED(bool forceRedraw) {
     return;
   }
 
-  static float lastRenderedWater = -999.0f;
-  static float lastRenderedExt = -999.0f;
-  static bool lastRenderedIntEn = true;
-  static bool lastRenderedExtEn = true;
-  static uint8_t lastRenderedSensorMode = 0xFF;
-  static uint8_t lastRenderedBrightness = 0xFF;
-  static uint16_t lastRenderedActiveErr = 0xFFFF;
-  static uint16_t lastRenderedAckErr = 0xFFFF;
   static bool lastRenderedOledState = false;
-  static bool lastRenderedBlink = false;
   static bool lastRenderedOta = false;
+  static uint8_t lastRenderedBrightness = 0xFF;
+  static uint8_t lastRenderedLayout = 0xFF;
+  static uint8_t lastWaterMode = 0xFF;
+  static bool lastWaterBlink = false;
+  static char lastWaterStr[16] = "";
+  static uint8_t lastExtMode = 0xFF;
+  static bool lastExtBlink = false;
+  static char lastExtStr[16] = "";
 
-  bool intEn = sensorCalibration.internalEnabled;
-  bool extEn = sensorCalibration.externalEnabled;
-  uint8_t sensorMode = displaySchedule.sensorDisplayMode;
-  uint8_t brightness = displaySchedule.brightness;
-
-  bool stateChanged = forceRedraw || (s.otaInProgress != lastRenderedOta) || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (sensorMode != lastRenderedSensorMode) || (brightness != lastRenderedBrightness) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
-
-  if (!stateChanged) return;
-
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
-
-  if (forceRedraw || brightness != lastRenderedBrightness) {
-    display.setContrast(oledContrastForPercent(brightness));
-    lastRenderedBrightness = brightness;
+  // Case 1: OLED physically OFF — clear once on transition (or forceRedraw), then avoid all I2C pushes
+  if (!s.oledPhysicalState) {
+    if (!forceRedraw && !lastRenderedOledState) {
+      return;
+    }
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    display.clearDisplay();
+    display.display();
+    xSemaphoreGive(i2cMutex);
+    lastRenderedOledState = false;
+    lastRenderedOta = false;
+    return;
   }
 
-  if (!s.oledPhysicalState) {
-    if (lastRenderedOledState) {
+  uint8_t brightness = displaySchedule.brightness;
+  bool contrastChanged = forceRedraw || (brightness != lastRenderedBrightness);
+
+  // Case 2: OTA active — draw screen once on entry/contrast change, ignore sensor and blink ticks
+  if (s.otaInProgress) {
+    bool otaPixelsChanged = forceRedraw || !lastRenderedOledState || !lastRenderedOta;
+    if (!contrastChanged && !otaPixelsChanged) {
+      return;
+    }
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    if (contrastChanged) {
+      display.setContrast(oledContrastForPercent(brightness));
+      lastRenderedBrightness = brightness;
+    }
+    if (otaPixelsChanged) {
       display.clearDisplay();
+      display.setTextSize(2);
+      display.setTextColor(SH110X_WHITE);
+      display.setCursor(4, 14);
+      display.print("OTA UPDATE");
+      display.setTextSize(1);
+      display.setCursor(22, 42);
+      display.print("IN PROGRESS...");
       display.display();
-      lastRenderedOledState = false;
+      lastRenderedOta = true;
+      lastRenderedOledState = true;
     }
     xSemaphoreGive(i2cMutex);
     return;
   }
 
-  display.clearDisplay();
+  // Case 3: Normal view — push frame only when visible layout or rendered slot output actually changes
+  bool intEn = sensorCalibration.internalEnabled;
+  bool extEn = sensorCalibration.externalEnabled;
+  uint8_t effectiveLayout = resolveOledLayout(displaySchedule.sensorDisplayMode, intEn, extEn);
+  bool showWater = (effectiveLayout == 1 || effectiveLayout == 3);
+  bool showExt = (effectiveLayout == 2 || effectiveLayout == 3);
 
-  if (s.otaInProgress) {
-    display.setTextSize(2);
-    display.setTextColor(SH110X_WHITE);
-    display.setCursor(4, 14);
-    display.print("OTA UPDATE");
-    display.setTextSize(1);
-    display.setCursor(22, 42);
-    display.print("IN PROGRESS...");
-    display.display();
-    xSemaphoreGive(i2cMutex);
-    lastRenderedOta = true;
-    lastRenderedOledState = s.oledPhysicalState;
+  uint8_t waterMode = 0;
+  bool waterBlink = false;
+  char waterStr[16] = "";
+  if (showWater) {
+    computeOledSlotRender(intEn, s.waterTemp,
+                          (s.activeErrors & ERR_TEMP_INT) != 0,
+                          (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                          s.oledBlinkState,
+                          &waterMode, &waterBlink, waterStr);
+  }
+
+  uint8_t extMode = 0;
+  bool extBlink = false;
+  char extStr[16] = "";
+  if (showExt) {
+    computeOledSlotRender(extEn, s.externalTemp,
+                          (s.activeErrors & ERR_TEMP_EXT) != 0,
+                          (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                          s.oledBlinkState,
+                          &extMode, &extBlink, extStr);
+  }
+
+  bool pixelsChanged = forceRedraw || !lastRenderedOledState || lastRenderedOta || (effectiveLayout != lastRenderedLayout);
+  if (!pixelsChanged && showWater) {
+    pixelsChanged = oledSlotRenderChanged(waterMode, waterBlink, waterStr, lastWaterMode, lastWaterBlink, lastWaterStr);
+  }
+  if (!pixelsChanged && showExt) {
+    pixelsChanged = oledSlotRenderChanged(extMode, extBlink, extStr, lastExtMode, lastExtBlink, lastExtStr);
+  }
+
+  if (!contrastChanged && !pixelsChanged) {
     return;
   }
 
-  // Resolve effective layout: 1=Water single, 2=Ambient single, 3=50/50 split
-  uint8_t effectiveLayout = 3;
-  if (sensorMode == 1) {
-    effectiveLayout = 1;
-  } else if (sensorMode == 2) {
-    effectiveLayout = 2;
-  } else if (sensorMode == 0 && (intEn != extEn)) {
-    effectiveLayout = intEn ? 1 : 2;
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+  if (contrastChanged) {
+    display.setContrast(oledContrastForPercent(brightness));
+    lastRenderedBrightness = brightness;
   }
 
-  if (effectiveLayout == 1) {
-    drawOledSingleSensor("WATER", intEn, s.waterTemp,
+  if (pixelsChanged) {
+    display.clearDisplay();
+    if (effectiveLayout == 1) {
+      drawOledSingleSensor("WATER", intEn, s.waterTemp,
+                           (s.activeErrors & ERR_TEMP_INT) != 0,
+                           (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
+                           s.oledBlinkState);
+    } else if (effectiveLayout == 2) {
+      drawOledSingleSensor("AMBIENT", extEn, s.externalTemp,
+                           (s.activeErrors & ERR_TEMP_EXT) != 0,
+                           (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
+                           s.oledBlinkState);
+    } else {
+      display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
+      display.drawFastHLine(0, 10, 63, SH110X_WHITE);
+      display.drawFastHLine(65, 10, 63, SH110X_WHITE);
+
+      drawOledHalfSensor(0, "WATER", 12, intEn, s.waterTemp,
                          (s.activeErrors & ERR_TEMP_INT) != 0,
                          (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
                          s.oledBlinkState);
-  } else if (effectiveLayout == 2) {
-    drawOledSingleSensor("AMBIENT", extEn, s.externalTemp,
+      drawOledHalfSensor(65, "AMBIENT", 74, extEn, s.externalTemp,
                          (s.activeErrors & ERR_TEMP_EXT) != 0,
                          (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
                          s.oledBlinkState);
-  } else {
-    display.drawFastVLine(63, 0, SCREEN_HEIGHT, SH110X_WHITE);
-    display.drawFastHLine(0, 10, 63, SH110X_WHITE);
-    display.drawFastHLine(65, 10, 63, SH110X_WHITE);
+    }
 
-    drawOledHalfSensor(0, "WATER", 12, intEn, s.waterTemp,
-                       (s.activeErrors & ERR_TEMP_INT) != 0,
-                       (s.acknowledgedErrors & ERR_TEMP_INT) != 0,
-                       s.oledBlinkState);
-    drawOledHalfSensor(65, "AMBIENT", 74, extEn, s.externalTemp,
-                       (s.activeErrors & ERR_TEMP_EXT) != 0,
-                       (s.acknowledgedErrors & ERR_TEMP_EXT) != 0,
-                       s.oledBlinkState);
+    display.display();
+
+    lastRenderedOledState = true;
+    lastRenderedOta = false;
+    lastRenderedLayout = effectiveLayout;
+    lastWaterMode = waterMode;
+    lastWaterBlink = waterBlink;
+    strcpy(lastWaterStr, waterStr);
+    lastExtMode = extMode;
+    lastExtBlink = extBlink;
+    strcpy(lastExtStr, extStr);
   }
 
-  display.display();
   xSemaphoreGive(i2cMutex);
-
-  lastRenderedWater = s.waterTemp;
-  lastRenderedExt = s.externalTemp;
-  lastRenderedIntEn = intEn;
-  lastRenderedExtEn = extEn;
-  lastRenderedSensorMode = sensorMode;
-  lastRenderedActiveErr = s.activeErrors;
-  lastRenderedAckErr = s.acknowledgedErrors;
-  lastRenderedOledState = s.oledPhysicalState;
-  lastRenderedBlink = s.oledBlinkState;
-  lastRenderedOta = s.otaInProgress;
 }
 
 void applyOledSchedule() {
@@ -4899,18 +4977,24 @@ void mainControlLoop(void* parameter) {
       lastLEDUpdate = millis();
     }
 
-    // Check OLED blink state for active sensor errors (every 500ms)
+    // Check OLED blink state for visible active sensor errors (every 500ms)
     if (millis() - lastOledBlinkTime >= 500) {
-      uint16_t activeErr = 0;
+      bool shouldBlink = false;
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        activeErr = sysState.activeErrors;
+        if (sysState.oledPhysicalState && !sysState.otaInProgress) {
+          bool intEn = sensorCalibration.internalEnabled;
+          bool extEn = sensorCalibration.externalEnabled;
+          uint8_t layout = resolveOledLayout(displaySchedule.sensorDisplayMode, intEn, extEn);
+          bool waterBlinkVisible = (layout == 1 || layout == 3) && intEn && ((sysState.activeErrors & ERR_TEMP_INT) != 0);
+          bool extBlinkVisible = (layout == 2 || layout == 3) && extEn && ((sysState.activeErrors & ERR_TEMP_EXT) != 0);
+          shouldBlink = waterBlinkVisible || extBlinkVisible;
+          if (shouldBlink) {
+            sysState.oledBlinkState = !sysState.oledBlinkState;
+          }
+        }
         xSemaphoreGive(stateMutex);
       }
-      if ((activeErr & ERR_TEMP_INT) || (activeErr & ERR_TEMP_EXT)) {
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-          sysState.oledBlinkState = !sysState.oledBlinkState;
-          xSemaphoreGive(stateMutex);
-        }
+      if (shouldBlink) {
         updateOLED(false);
       }
       lastOledBlinkTime = millis();
