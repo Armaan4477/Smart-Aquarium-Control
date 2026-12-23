@@ -27,9 +27,10 @@
 #include <Adafruit_SH110X.h>
 #include <Adafruit_NeoPixel.h>
 #include <Update.h>
+#include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.0.3"
+#define FIRMWARE_VERSION "V21.1.0"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -3881,6 +3882,29 @@ esp_err_t handleRollback(httpd_req_t* req) {
   return ESP_OK;
 }
 
+esp_err_t handleCancelScheduledOta(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  bool pending = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    pending = sysState.pendingScheduledUpdate;
+    xSemaphoreGive(stateMutex);
+  }
+  if (!pending) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"No scheduled update pending\"}");
+  }
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  if (running == NULL || esp_ota_set_boot_partition(running) != ESP_OK) {
+    storeLogEntry("Failed to cancel scheduled firmware update");
+    return httpdSend(req, 500, "application/json", "{\"error\":\"Failed to restore running boot partition\"}");
+  }
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    sysState.pendingScheduledUpdate = false;
+    xSemaphoreGive(stateMutex);
+  }
+  storeLogEntry("Scheduled firmware update cancelled");
+  return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}", HTTPD_RESP_USE_STRLEN, true);
+}
+
 esp_err_t handleReboot(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
   storeLogEntry("System reboot initiated by user");
@@ -4207,7 +4231,7 @@ void startMainWebServer() {
   httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
   httpConfig.server_port = 80;
   httpConfig.ctrl_port = 32768;
-  httpConfig.max_uri_handlers = 76;
+  httpConfig.max_uri_handlers = 80;
   httpConfig.max_open_sockets = 7;
   httpConfig.lru_purge_enable = true;
   httpConfig.stack_size = 8192;
@@ -4284,6 +4308,7 @@ void startMainWebServer() {
       { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
       { "/ota", HTTP_GET, handleOtaPage, NULL },
       { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/ota_cancel", HTTP_POST, handleCancelScheduledOta, NULL },
       { "/api/rollback", HTTP_POST, handleRollback, NULL },
       { "/api/reboot", HTTP_POST, handleReboot, NULL },
       { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
@@ -4573,6 +4598,7 @@ void setup() {
       { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
       { "/api/restore", HTTP_POST, handleRestore, NULL },
       { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/ota_cancel", HTTP_POST, handleCancelScheduledOta, NULL },
       { "/api/rollback", HTTP_POST, handleRollback, NULL },
       { "/api/reboot", HTTP_POST, handleReboot, NULL },
       { "/api/reset", HTTP_POST, handleFactoryReset, NULL },

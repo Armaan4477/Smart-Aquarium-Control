@@ -260,7 +260,10 @@ const char otaPage[] PROGMEM = R"html(
         </div>
         
         <div id="pendingUpdateBanner" style="display: none; background-color: var(--warning-color); color: #000; padding: 15px; border-radius: 8px; margin-bottom: 20px; font-weight: bold;">
-            An update is currently scheduled to be applied at midnight. To cancel this update, click the 'Revert to Previous Firmware' button below.
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+                <span>An update is currently scheduled to be applied at midnight.</span>
+                <button type="button" id="cancelSchedBtn" class="button" style="background-color: var(--error-color); padding: 8px 14px; font-size: 0.9rem;" onclick="cancelScheduledOta()">Cancel Scheduled Update</button>
+            </div>
         </div>
 
         <div class="card">
@@ -417,6 +420,27 @@ const char otaPage[] PROGMEM = R"html(
             uploadBtnNow.innerText = 'Update Now';
             uploadBtnSchedule.innerText = 'Schedule for Midnight';
             progressBar.style.backgroundColor = 'var(--error-color)';
+        }
+
+        async function cancelScheduledOta() {
+            if (!confirm('Cancel the scheduled midnight firmware update? The ESP32 will stay on the current firmware without rebooting.')) return;
+            const btn = document.getElementById('cancelSchedBtn');
+            btn.disabled = true;
+            btn.innerText = 'Cancelling...';
+            try {
+                const res = await fetch('/api/ota_cancel', { method: 'POST' });
+                if (!res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    throw new Error(data.error || ('HTTP ' + res.status));
+                }
+                document.getElementById('pendingUpdateBanner').style.display = 'none';
+                showStatus('Scheduled firmware update cancelled.', 'success');
+            } catch (err) {
+                showStatus('Failed to cancel scheduled update: ' + err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = 'Cancel Scheduled Update';
+            }
         }
 
         function triggerRollback() {

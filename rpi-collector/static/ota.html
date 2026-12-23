@@ -46,6 +46,7 @@
     <div class="container">
         <div id="pendingBanner" class="error-banner hidden" style="border-color:var(--warning-color); color:var(--warning-color); background:rgba(255,193,7,0.12);">
             <span>A firmware update is scheduled to install at midnight.</span>
+            <button id="cancelSchedBtn" class="btn btn-danger btn-sm" onclick="cancelScheduledOta()">Cancel Scheduled Update</button>
         </div>
 
         <div class="card">
@@ -207,6 +208,23 @@
 
             xhr.open('POST', '/api/esp32/update' + (isScheduled ? '?schedule=true' : ''), true);
             xhr.send(fd);
+        }
+
+        async function cancelScheduledOta() {
+            if (!confirm('Cancel the scheduled midnight firmware update? The ESP32 will stay on the current firmware without rebooting.')) return;
+            const btn = document.getElementById('cancelSchedBtn');
+            btn.disabled = true;
+            try {
+                await apiJson('/api/esp32/ota_cancel', { method: 'POST' });
+                document.getElementById('pendingBanner').classList.add('hidden');
+                document.getElementById('otaMsg').textContent = 'Scheduled firmware update cancelled.';
+                showToast('Scheduled update cancelled', 'success');
+                loadOtaStatus();
+            } catch (err) {
+                showToast('Cancel failed: ' + err.message, 'error');
+            } finally {
+                btn.disabled = false;
+            }
         }
 
         async function doRollback() {

@@ -403,6 +403,11 @@ def esp32_ota_status():
     return _esp32_forward("/api/ota_status", "GET")
 
 
+@app.post("/api/esp32/ota_cancel")
+def esp32_ota_cancel():
+    return _esp32_forward("/api/ota_cancel", "POST")
+
+
 @app.post("/api/esp32/rollback")
 def esp32_rollback():
     return _esp32_forward("/api/rollback", "POST")
