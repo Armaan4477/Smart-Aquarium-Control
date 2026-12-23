@@ -201,6 +201,82 @@ header p {
     margin-bottom: 20px;
 }
 
+/* ESP32-style Temperature Cards */
+.temperature-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+    align-items: stretch;
+}
+
+.temperature-item {
+    text-align: center;
+    padding: 15px;
+    background-color: #f8f9fa;
+    border-radius: var(--border-radius);
+    transition: var(--transition);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+}
+
+.temperature-item:hover {
+    background-color: #e9ecef;
+}
+
+[data-theme="dark"] .temperature-item {
+    background-color: #2C2C2C;
+}
+
+[data-theme="dark"] .temperature-item:hover {
+    background-color: #3C3C3C;
+}
+
+.temperature-item.internal {
+    border-left: 4px solid var(--success-color);
+}
+
+.temperature-item.external {
+    border-left: 4px solid var(--accent-color);
+}
+
+.temperature-label {
+    font-size: 1rem;
+    color: var(--text-light);
+    margin-bottom: 8px;
+    font-weight: 500;
+}
+
+.sensor-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 8px;
+    padding: 0 10px;
+}
+
+.sensor-label {
+    font-size: 1rem;
+    color: var(--text-light);
+    font-weight: 500;
+}
+
+.temperature-value {
+    font-size: 1.4rem;
+    font-weight: bold;
+    color: var(--primary-color);
+}
+
+.temperature-value.disabled {
+    color: var(--text-light);
+}
+
+@media (max-width: 768px) {
+    .temperature-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
 /* ESP32-style Relay & Navigation Buttons */
 .relay-buttons {
     display: grid;

@@ -5,11 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js"></script>
+    <script src="/static/theme.js?v=20.10.3"></script>
     <script src="/static/vendor/chart.js"></script>
     <script src="/static/vendor/moment.min.js"></script>
     <script src="/static/vendor/chartjs-adapter-moment.min.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/style.css?v=20.10.3">
 </head>
 <body>
     <header>
@@ -37,15 +37,20 @@
 
         <!-- 1. Temperature -->
         <div class="card">
-            <h3>Temperatures</h3>
-            <div class="grid-2">
-                <div class="metric-box">
-                    <span class="metric-label">Water</span>
-                    <span class="metric-value" id="val-water">--°C</span>
+            <div class="temperature-grid">
+                <div class="temperature-item internal">
+                    <div class="temperature-label">Water Sensor</div>
+                    <div class="sensor-row">
+                        <span class="sensor-label">Temperature:</span>
+                        <span class="temperature-value" id="val-water">-- °C</span>
+                    </div>
                 </div>
-                <div class="metric-box">
-                    <span class="metric-label">Ambient</span>
-                    <span class="metric-value" id="val-ambient">--°C</span>
+                <div class="temperature-item external">
+                    <div class="temperature-label">Ambient Sensor</div>
+                    <div class="sensor-row">
+                        <span class="sensor-label">Temperature:</span>
+                        <span class="temperature-value" id="val-ambient">-- °C</span>
+                    </div>
                 </div>
             </div>
         </div>
@@ -69,8 +74,6 @@
             <div class="header-actions">
                 <h3 style="margin-bottom:0;">Temperature History</h3>
                 <div class="actions-row">
-                    <label class="day-chip"><input type="checkbox" id="chk-water-chart" checked onchange="toggleChartSeries(0, this.checked)"> Water</label>
-                    <label class="day-chip"><input type="checkbox" id="chk-ambient-chart" checked onchange="toggleChartSeries(1, this.checked)"> Ambient</label>
                     <select id="time-range" onchange="loadChart()" style="width:auto; padding:6px 10px; font-size:0.88rem;">
                         <option value="60">Last 1 Hour</option>
                         <option value="720">Last 12 Hours</option>
@@ -115,15 +118,18 @@
         </div>
 
         <!-- 5. Navigation Buttons -->
-        <div class="navigation-buttons">
-            <a href="/tempschedules" class="button nav-button">Temp Schedules</a>
-            <a href="/mainSchedules" class="button nav-button">Main Schedules</a>
-            <a href="/devicesettings" class="button nav-button nav-full">Device Settings</a>
-            <a href="/logs" class="button nav-button nav-full">View Logs</a>
+        <div class="card">
+            <h3>Management &amp; Tools</h3>
+            <div class="navigation-buttons" style="margin-bottom:0;">
+                <a href="/tempschedules" class="button nav-button">Temp Schedules</a>
+                <a href="/mainSchedules" class="button nav-button">Main Schedules</a>
+                <a href="/devicesettings" class="button nav-button nav-full">Device Settings</a>
+                <a href="/logs" class="button nav-button nav-full">View Logs</a>
+            </div>
         </div>
     </div>
 
     <div id="toast"></div>
-    <script src="/static/app.js"></script>
+    <script src="/static/app.js?v=20.10.3"></script>
 </body>
 </html>

@@ -55,10 +55,12 @@ async function loadLiveStatus() {
         dot.className = 'dot online';
         txt.textContent = 'ESP32 Connected';
 
-        document.getElementById('val-water').textContent =
-            d.internal_enabled ? (Number(d.internal_c).toFixed(2) + '°C') : 'Disabled';
-        document.getElementById('val-ambient').textContent =
-            d.external_enabled ? (Number(d.external_c).toFixed(2) + '°C') : 'Disabled';
+        const wEl = document.getElementById('val-water');
+        const aEl = document.getElementById('val-ambient');
+        wEl.textContent = d.internal_enabled ? (Number(d.internal_c).toFixed(1) + ' °C') : 'Disabled';
+        wEl.classList.toggle('disabled', !d.internal_enabled);
+        aEl.textContent = d.external_enabled ? (Number(d.external_c).toFixed(1) + ' °C') : 'Disabled';
+        aEl.classList.toggle('disabled', !d.external_enabled);
         if (window.syncHeaderEspClock) window.syncHeaderEspClock(d.timestamp);
         document.getElementById('val-heap').textContent =
             d.free_heap ? Math.round(d.free_heap / 1024) + ' KB' : '--';
@@ -125,7 +127,17 @@ async function loadHealthSummary() {
             (h.db_status_rows || 0) + ' status / ' + (h.db_log_rows || 0) + ' logs';
         const upEl = document.getElementById('val-uptime');
         if (upEl) {
-            upEl.textContent = h.uptime_pending ? 'Pending...' : (h.is_offline ? 'Offline' : formatUptime(h.uptime_seconds));
+            if (h.uptime_pending) {
+                upEl.textContent = 'Pending...';
+            } else if (h.is_offline) {
+                upEl.textContent = 'Offline';
+            } else if (h.uptime_seconds !== undefined) {
+                upEl.textContent = formatUptime(h.uptime_seconds);
+            } else {
+                const rel = await apiJson('/relays/latest').catch(() => null);
+                const sec = rel ? ((rel.uptime_days || 0) * 86400 + (rel.uptime_seconds || 0)) : null;
+                upEl.textContent = formatUptime(sec);
+            }
         }
     } catch (e) {}
 }
@@ -268,16 +280,7 @@ function initChartIfNeeded() {
                 },
                 legend: {
                     position: 'top',
-                    labels: { usePointStyle: true, boxWidth: 8 },
-                    onClick(e, legendItem, legend) {
-                        const idx = legendItem.datasetIndex;
-                        const ci = legend.chart;
-                        const nextVisible = !ci.isDatasetVisible(idx);
-                        ci.setDatasetVisibility(idx, nextVisible);
-                        ci.update();
-                        const chk = document.getElementById(idx === 0 ? 'chk-water-chart' : 'chk-ambient-chart');
-                        if (chk) chk.checked = nextVisible;
-                    }
+                    labels: { usePointStyle: true, boxWidth: 8 }
                 }
             },
             scales: {
@@ -305,12 +308,6 @@ function initChartIfNeeded() {
             }
         }
     });
-}
-
-function toggleChartSeries(idx, visible) {
-    initChartIfNeeded();
-    tempChart.setDatasetVisibility(idx, visible);
-    tempChart.update();
 }
 
 async function loadChart() {

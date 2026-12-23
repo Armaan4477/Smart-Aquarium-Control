@@ -28,7 +28,7 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.0.0"
+#define FIRMWARE_VERSION "V21.0.1"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
