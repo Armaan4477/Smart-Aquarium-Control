@@ -316,7 +316,7 @@ def _health_ping():
                 uptime_state["uptime_pending"] = False
                 log.info("First health ping received — uptime counter active.")
 
-            uptime_state["rpi_uptime_seconds"] += 10
+            uptime_state["rpi_uptime_seconds"] += config.PING_INTERVAL
             uptime_state["failed_ping_count"] = 0
 
             # Persist updated uptime so a future container restart can resume

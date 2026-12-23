@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wi-Fi Configuration - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Wi-Fi Configuration</h1>
+                <p>Manage ESP32 STA &amp; AP network settings</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <h3>Current Wi-Fi Status</h3>
+            <div class="relay-row"><span>Connected SSID</span><strong id="curSsid">--</strong></div>
+            <div class="relay-row"><span>ESP32 IP</span><strong id="curIp">--</strong></div>
+            <div class="relay-row"><span>Signal (RSSI)</span><strong id="curRssi">--</strong></div>
+        </div>
+
+        <div class="card">
+            <div class="header-actions">
+                <h3 style="margin-bottom:0;">STA Credentials</h3>
+                <button class="btn btn-sm btn-secondary" onclick="scanWifi()">Scan Networks</button>
+            </div>
+            <div id="scanResults" class="hidden" style="margin-bottom:12px;"></div>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="staSsid">Wi-Fi SSID</label>
+                    <input type="text" id="staSsid">
+                </div>
+                <div class="form-group">
+                    <label for="staPass">Wi-Fi Password</label>
+                    <input type="password" id="staPass">
+                </div>
+            </div>
+            <h3 style="margin-top:8px;">Fallback AP Credentials</h3>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="apSsid">AP SSID</label>
+                    <input type="text" id="apSsid">
+                </div>
+                <div class="form-group">
+                    <label for="apPass">AP Password</label>
+                    <input type="password" id="apPass">
+                </div>
+            </div>
+            <button class="btn" onclick="saveWifi()">Save Wi-Fi Config</button>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        async function loadWifi() {
+            try {
+                const [st, cfg] = await Promise.all([
+                    apiJson('/api/esp32/wifi/status'),
+                    apiJson('/api/esp32/wifi/config')
+                ]);
+                document.getElementById('curSsid').textContent = st.ssid || '--';
+                document.getElementById('curIp').textContent = st.ip || '--';
+                document.getElementById('curRssi').textContent = st.rssi !== undefined ? (st.rssi + ' dBm') : '--';
+                document.getElementById('staSsid').value = cfg.ssid || '';
+                document.getElementById('apSsid').value = cfg.apSsid || '';
+            } catch (err) {
+                showToast('Failed to load Wi-Fi info: ' + err.message, 'error');
+            }
+        }
+
+        async function scanWifi() {
+            try {
+                showToast('Scanning Wi-Fi networks...', '');
+                const nets = await apiJson('/api/esp32/wifi/scan');
+                const box = document.getElementById('scanResults');
+                box.classList.remove('hidden');
+                box.innerHTML = '';
+                (Array.isArray(nets) ? nets : []).forEach(n => {
+                    const b = document.createElement('button');
+                    b.className = 'btn btn-sm btn-secondary';
+                    b.style.margin = '4px';
+                    b.textContent = `${n.ssid} (${n.rssi} dBm)`;
+                    b.onclick = () => { document.getElementById('staSsid').value = n.ssid; };
+                    box.appendChild(b);
+                });
+            } catch (err) {
+                showToast('Scan failed: ' + err.message, 'error');
+            }
+        }
+
+        async function saveWifi() {
+            try {
+                await apiJson('/api/esp32/wifi/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ssid: document.getElementById('staSsid').value,
+                        password: document.getElementById('staPass').value,
+                        apSsid: document.getElementById('apSsid').value,
+                        apPassword: document.getElementById('apPass').value
+                    })
+                });
+                showToast('Wi-Fi config saved', 'success');
+            } catch (err) {
+                showToast('Failed to save: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadWifi);
+    </script>
+</body>
+</html>

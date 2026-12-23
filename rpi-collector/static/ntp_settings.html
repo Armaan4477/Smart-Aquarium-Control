@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NTP Time Settings - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>NTP Time Settings</h1>
+                <p>Manage ESP32 hardware RTC &amp; NTP synchronization</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <div class="header-actions">
+                <h3 style="margin-bottom:0;">Current ESP32 Time</h3>
+                <button class="btn btn-sm btn-secondary" onclick="loadTime()">Refresh Time</button>
+            </div>
+            <p style="font-size:1.3rem; font-weight:700; margin-bottom:12px;" id="curTime">--</p>
+            <div class="actions-row">
+                <button class="btn btn-sm" onclick="syncBrowserTime()">Sync with Browser Time</button>
+                <button class="btn btn-sm btn-success" onclick="syncNtpNow()">Sync via NTP Now</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>NTP Server &amp; Timezone</h3>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="ntpServer">NTP Server</label>
+                    <input type="text" id="ntpServer" placeholder="pool.ntp.org">
+                </div>
+                <div class="form-group">
+                    <label for="ntpTz">POSIX Timezone</label>
+                    <input type="text" id="ntpTz" placeholder="IST-5:30">
+                </div>
+            </div>
+            <div class="actions-row">
+                <button class="btn" onclick="saveNtp()">Save NTP Config</button>
+                <button class="btn btn-secondary" onclick="testNtp()">Test NTP Server</button>
+            </div>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        async function loadTime() {
+            try {
+                const t = await apiJson('/api/esp32/time');
+                document.getElementById('curTime').textContent = t.time || t.timestamp || JSON.stringify(t);
+            } catch (err) {
+                showToast('Failed to read time: ' + err.message, 'error');
+            }
+        }
+
+        async function loadNtp() {
+            try {
+                const d = await apiJson('/api/esp32/ntpConfig');
+                document.getElementById('ntpServer').value = d.server || '';
+                document.getElementById('ntpTz').value = d.timezone || '';
+            } catch (e) {}
+        }
+
+        async function syncBrowserTime() {
+            try {
+                await apiJson('/api/esp32/sync_time', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ timestamp: Math.floor(Date.now() / 1000) })
+                });
+                showToast('Time synced from browser', 'success');
+                loadTime();
+            } catch (err) {
+                showToast('Sync failed: ' + err.message, 'error');
+            }
+        }
+
+        async function syncNtpNow() {
+            try {
+                await apiJson('/api/esp32/sync_ntp', { method: 'POST' });
+                showToast('NTP sync triggered', 'success');
+                loadTime();
+            } catch (err) {
+                showToast('NTP sync failed: ' + err.message, 'error');
+            }
+        }
+
+        async function saveNtp() {
+            try {
+                await apiJson('/api/esp32/ntpConfig', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        server: document.getElementById('ntpServer').value.trim(),
+                        timezone: document.getElementById('ntpTz').value.trim()
+                    })
+                });
+                showToast('NTP config saved', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function testNtp() {
+            try {
+                await apiJson('/api/esp32/testNtp', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ server: document.getElementById('ntpServer').value.trim() })
+                });
+                showToast('NTP server reachable!', 'success');
+            } catch (err) {
+                showToast('NTP test failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => { loadTime(); loadNtp(); });
+    </script>
+</body>
+</html>

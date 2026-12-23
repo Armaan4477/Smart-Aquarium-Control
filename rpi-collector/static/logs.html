@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>System Logs - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>System Logs</h1>
+                <p>ESP32 live logs &amp; Docker SQLite archive</p>
+            </div>
+            <div class="header-controls">
+                <a href="/" class="btn btn-header btn-sm">Back to Dashboard</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <div class="header-actions">
+                <div class="actions-row">
+                    <button class="btn btn-sm" onclick="loadLiveLogs()">Live ESP32 Logs</button>
+                    <button class="btn btn-sm btn-secondary" onclick="loadDbLogs()">SQLite Archived Logs</button>
+                </div>
+                <div class="actions-row" style="min-width:260px;">
+                    <input type="text" id="searchBox" placeholder="Search logs..." oninput="filterRows()">
+                </div>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Timestamp</th>
+                        <th>Message</th>
+                    </tr>
+                </thead>
+                <tbody id="logsBody"></tbody>
+            </table>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        let allLogs = [];
+
+        function renderLogs(rows) {
+            const body = document.getElementById('logsBody');
+            body.innerHTML = '';
+            rows.forEach(item => {
+                const tr = document.createElement('tr');
+                tr.innerHTML = `<td>${item.id ?? item.esp32_id ?? '-'}</td><td>${item.timestamp || item.esp32_time || item.collected_at || '-'}</td><td></td>`;
+                tr.children[2].textContent = item.message || '';
+                body.appendChild(tr);
+            });
+        }
+
+        function filterRows() {
+            const q = document.getElementById('searchBox').value.trim().toLowerCase();
+            if (!q) return renderLogs(allLogs);
+            renderLogs(allLogs.filter(x => (x.message || '').toLowerCase().includes(q)));
+        }
+
+        async function loadLiveLogs() {
+            try {
+                const data = await apiJson('/api/esp32/logs');
+                allLogs = (data.logs || []).slice().reverse();
+                filterRows();
+                showToast('Loaded live ESP32 logs', 'success');
+            } catch (err) {
+                showToast('Failed to load live logs: ' + err.message, 'error');
+            }
+        }
+
+        async function loadDbLogs() {
+            try {
+                allLogs = await apiJson('/api/logs?limit=250');
+                filterRows();
+                showToast('Loaded archived SQLite logs', 'success');
+            } catch (err) {
+                showToast('Failed to load archived logs: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadLiveLogs);
+    </script>
+</body>
+</html>

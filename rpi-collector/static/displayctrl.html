@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Display Control - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Display Control</h1>
+                <p>OLED power override, sensor layout, brightness &amp; schedule</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <h3>Display Power Override</h3>
+            <div class="actions-row">
+                <button class="btn btn-sm btn-secondary ovr-btn" data-mode="0" onclick="setOverride(0)">Follow Schedule</button>
+                <button class="btn btn-sm btn-secondary ovr-btn" data-mode="1" onclick="setOverride(1)">Force ON</button>
+                <button class="btn btn-sm btn-secondary ovr-btn" data-mode="2" onclick="setOverride(2)">Force OFF</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>Sensor Display Layout</h3>
+            <div class="actions-row">
+                <button class="btn btn-sm btn-secondary sens-btn" data-mode="0" onclick="setSensorMode(0)">Dynamic</button>
+                <button class="btn btn-sm btn-secondary sens-btn" data-mode="1" onclick="setSensorMode(1)">Force Water</button>
+                <button class="btn btn-sm btn-secondary sens-btn" data-mode="2" onclick="setSensorMode(2)">Force Ambient</button>
+                <button class="btn btn-sm btn-secondary sens-btn" data-mode="3" onclick="setSensorMode(3)">Force Both</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>OLED Brightness: <span id="brightVal">100%</span></h3>
+            <input type="range" id="brightSlider" min="10" max="100" step="10" value="100"
+                   oninput="document.getElementById('brightVal').textContent = this.value + '%'"
+                   onchange="setBrightness(this.value)" style="width:100%;">
+        </div>
+
+        <div class="card">
+            <h3>Display Schedule</h3>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="onTime">Turn ON Time</label>
+                    <input type="time" id="onTime">
+                </div>
+                <div class="form-group">
+                    <label for="offTime">Turn OFF Time</label>
+                    <input type="time" id="offTime">
+                </div>
+            </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="schedEnabled">
+                <label for="schedEnabled" style="margin:0;">Schedule Enabled</label>
+            </div>
+            <button class="btn" onclick="saveSchedule()">Save Display Schedule</button>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        function highlightButtons(sel, val) {
+            document.querySelectorAll(sel).forEach(b => {
+                b.className = 'btn btn-sm ' + (parseInt(b.dataset.mode, 10) === val ? '' : 'btn-secondary') + ' ' + sel.slice(1);
+            });
+        }
+
+        async function loadDisplay() {
+            try {
+                const d = await apiJson('/api/esp32/display/schedule');
+                highlightButtons('.ovr-btn', d.overrideMode ?? 0);
+                highlightButtons('.sens-btn', d.sensorDisplayMode ?? 0);
+                const br = d.brightness ?? 100;
+                document.getElementById('brightSlider').value = br;
+                document.getElementById('brightVal').textContent = br + '%';
+                document.getElementById('onTime').value = String(d.onHour ?? 8).padStart(2, '0') + ':' + String(d.onMinute ?? 0).padStart(2, '0');
+                document.getElementById('offTime').value = String(d.offHour ?? 22).padStart(2, '0') + ':' + String(d.offMinute ?? 0).padStart(2, '0');
+                document.getElementById('schedEnabled').checked = !!d.enabled;
+            } catch (err) {
+                showToast('Failed to load display settings: ' + err.message, 'error');
+            }
+        }
+
+        async function setOverride(mode) {
+            try {
+                await apiJson('/api/esp32/display/schedule/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ overrideMode: mode })
+                });
+                highlightButtons('.ovr-btn', mode);
+                showToast('Display power override updated', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function setSensorMode(mode) {
+            try {
+                await apiJson('/api/esp32/display/schedule/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sensorDisplayMode: mode })
+                });
+                highlightButtons('.sens-btn', mode);
+                showToast('Sensor layout updated', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function setBrightness(val) {
+            try {
+                await apiJson('/api/esp32/display/schedule/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ brightness: parseInt(val, 10) })
+                });
+                showToast('Brightness updated', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function saveSchedule() {
+            const onParts = (document.getElementById('onTime').value || '08:00').split(':');
+            const offParts = (document.getElementById('offTime').value || '22:00').split(':');
+            try {
+                await apiJson('/api/esp32/display/schedule/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        onHour: parseInt(onParts[0], 10),
+                        onMinute: parseInt(onParts[1], 10),
+                        offHour: parseInt(offParts[0], 10),
+                        offMinute: parseInt(offParts[1], 10),
+                        enabled: document.getElementById('schedEnabled').checked
+                    })
+                });
+                showToast('Display schedule saved', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadDisplay);
+    </script>
+</body>
+</html>

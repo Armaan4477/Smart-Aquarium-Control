@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Device Settings - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        .section-subtitle {
+            color: var(--text-light);
+            font-size: 0.9rem;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 12px;
+            padding-bottom: 6px;
+            border-bottom: 1px solid var(--border-color);
+        }
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.55);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 9000;
+            padding: 16px;
+        }
+        .modal-box {
+            background: var(--card-color);
+            color: var(--text-color);
+            border-radius: var(--border-radius);
+            box-shadow: 0 8px 28px rgba(0,0,0,0.35);
+            padding: 24px;
+            width: 100%;
+            max-width: 400px;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Device Settings</h1>
+                <p>Configure hardware, display, alerts, and system settings</p>
+            </div>
+            <div class="header-controls">
+                <a href="/" class="btn btn-header btn-sm">Back to Dashboard</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <!-- Card 1: System Management -->
+        <div class="card">
+            <h3>System Management</h3>
+            <div class="navigation-buttons">
+                <button class="button off nav-full" onclick="rebootEsp32()">Reboot Device</button>
+                <button class="button nav-button" onclick="openSyncModal()">Sync Time</button>
+                <a class="button nav-button" href="/auto_reboot">Scheduled Auto-Reboot</a>
+            </div>
+        </div>
+
+        <!-- Card 2: Configuration Options -->
+        <div class="card">
+            <h3>Configuration Options</h3>
+
+            <h4 class="section-subtitle">Hardware Setup</h4>
+            <div class="navigation-buttons">
+                <a class="button nav-button" href="/tempcontrol">Sensor Control</a>
+                <a class="button nav-button" href="/displayctrl">Display Control</a>
+            </div>
+
+            <h4 class="section-subtitle" style="margin-top:20px;">Security &amp; Services</h4>
+            <div class="navigation-buttons">
+                <a class="button nav-button" href="/authconfig">Device Access Management</a>
+                <a class="button nav-button" href="/wifiConfig">Wi-Fi Settings</a>
+                <a class="button nav-button" href="/ntp_settings">Time &amp; NTP Settings</a>
+                <a class="button nav-button" href="/emailConfig">Email Settings</a>
+                <a class="button nav-button nav-full" href="/dockerConfig">Docker Settings</a>
+            </div>
+
+            <h4 class="section-subtitle" style="margin-top:20px;">System Maintenance</h4>
+            <div class="navigation-buttons">
+                <a class="button nav-button" href="/backuprestore">Backup / Restore</a>
+                <a class="button nav-button" href="/ota">Firmware Update</a>
+            </div>
+
+            <div class="navigation-buttons" style="margin-top:15px;">
+                <button class="button off nav-full" onclick="factoryReset()">Factory Reset</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Sync Time Modal -->
+    <div id="syncModal" class="modal-backdrop hidden" onclick="if (event.target === this) closeSyncModal()">
+        <div class="modal-box">
+            <h3 style="margin-bottom:16px;">Sync Time</h3>
+            <div class="navigation-buttons" style="grid-template-columns:1fr; gap:10px;">
+                <button class="button nav-button" onclick="syncTimeWithDevice()">Sync Time with Device</button>
+                <button class="button nav-button" onclick="syncTimeWithNtp()">Sync Time with Time Server</button>
+                <button class="button" style="background-color:var(--text-light); margin-top:6px;" onclick="closeSyncModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast"></div>
+    <script>
+        function openSyncModal() {
+            document.getElementById('syncModal').classList.remove('hidden');
+        }
+        function closeSyncModal() {
+            document.getElementById('syncModal').classList.add('hidden');
+        }
+        async function syncTimeWithDevice() {
+            try {
+                await apiJson('/api/esp32/sync_time', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ timestamp: Math.floor(Date.now() / 1000) })
+                });
+                closeSyncModal();
+                showToast('Time synced with browser device', 'success');
+            } catch (err) {
+                showToast('Sync failed: ' + err.message, 'error');
+            }
+        }
+        async function syncTimeWithNtp() {
+            try {
+                await apiJson('/api/esp32/sync_ntp', { method: 'POST' });
+                closeSyncModal();
+                showToast('Time synced with NTP server', 'success');
+            } catch (err) {
+                showToast('NTP sync failed: ' + err.message, 'error');
+            }
+        }
+        async function rebootEsp32() {
+            if (!confirm('Reboot the ESP32 now?')) return;
+            try {
+                await apiJson('/api/esp32/reboot', { method: 'POST' });
+                showToast('ESP32 is rebooting...', 'success');
+            } catch (err) {
+                showToast('Reboot failed: ' + err.message, 'error');
+            }
+        }
+        async function factoryReset() {
+            if (!confirm('Factory reset ALL ESP32 settings and schedules? This cannot be undone.')) return;
+            try {
+                await apiJson('/api/esp32/reset', { method: 'POST' });
+                showToast('Factory reset triggered', 'success');
+            } catch (err) {
+                showToast('Factory reset failed: ' + err.message, 'error');
+            }
+        }
+    </script>
+</body>
+</html>

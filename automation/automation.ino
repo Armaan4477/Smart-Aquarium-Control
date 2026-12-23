@@ -28,7 +28,7 @@
 #include <Update.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V20.10.1"
+#define FIRMWARE_VERSION "V21.0.0"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -220,6 +220,19 @@ httpd_handle_t apiHttpServer = NULL;
 WebSocketsServer webSocket = WebSocketsServer(81);
 WiFiClientSecure ssl_client;
 SMTPClient smtp(ssl_client);
+
+// Port 80 dynamic lifecycle (disabled while Docker collector is active on port 82)
+static unsigned long bootStartMs = 0;
+static unsigned long lastCollectorSeenMs = 0;
+static bool collectorEverSeen = false;
+static bool dockerConnected = false;
+static bool manualWebUiEnabled = false;
+static unsigned long manualWebUiExpireMs = 0;  // 0 = never auto-expire
+static bool mainWebServerRunning = false;
+static const unsigned long COLLECTOR_TIMEOUT_MS = 90000UL;  // 3 x 30s ping interval
+
+void startMainWebServer();
+void stopMainWebServer();
 
 // Shared static buffer for reading large HTTP bodies (e.g. /api/restore) without heap Strings
 static char httpBodyBuf[8192];
@@ -2103,6 +2116,10 @@ void sendEmailWithLogs(const char* trigger) {
 
 // --- Zero-Heap Authentication Helper ---
 bool checkAuthentication(httpd_req_t* req) {
+  // Port 82 (Collector API) is dedicated to the Docker collector; auth is handled there
+  if (apiHttpServer != NULL && req->handle == apiHttpServer) {
+    return true;
+  }
   int sockfd = httpd_req_to_sockfd(req);
   uint8_t ip[4] = { 0, 0, 0, 0 };
   struct sockaddr_storage addr;
@@ -3019,6 +3036,7 @@ esp_err_t handleClearError(httpd_req_t* req) {
 }
 
 esp_err_t handleApiClearError(httpd_req_t* req) {
+  markCollectorSeen();
   char body[256];
   if (httpdReadBody(req, body, sizeof(body))) {
     StaticJsonAllocator<512> jsonAlloc;
@@ -3827,8 +3845,12 @@ esp_err_t handleOtaStatus(httpd_req_t* req) {
     pending = sysState.pendingScheduledUpdate;
     xSemaphoreGive(stateMutex);
   }
-  char buf[64];
-  snprintf(buf, sizeof(buf), "{\"pendingUpdate\":%s}", pending ? "true" : "false");
+  char buf[160];
+  snprintf(buf, sizeof(buf),
+           "{\"version\":\"%s\",\"date\":\"%s\",\"canRollback\":%s,\"pendingUpdate\":%s}",
+           FIRMWARE_VERSION, FIRMWARE_DATE,
+           Update.canRollBack() ? "true" : "false",
+           pending ? "true" : "false");
   return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
@@ -4036,11 +4058,18 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
   return ESP_OK;
 }
 
+static inline void markCollectorSeen() {
+  lastCollectorSeenMs = millis();
+  collectorEverSeen = true;
+  dockerConnected = true;
+}
+
 // --- Collector API Handlers (Port 82) ---
 esp_err_t handleApiPing(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
     return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
+  markCollectorSeen();
   return httpdSend(req, 200, "application/json", "{\"status\":\"ok\"}", HTTPD_RESP_USE_STRLEN, true);
 }
 
@@ -4048,6 +4077,7 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
     return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
+  markCollectorSeen();
 
   SystemState s;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -4065,14 +4095,23 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
              t.tm_hour, t.tm_min, t.tm_sec);
   }
 
-  char json[416];
+  unsigned long remSec = 0;
+  if (manualWebUiEnabled && manualWebUiExpireMs != 0) {
+    long diff = (long)(manualWebUiExpireMs - millis());
+    if (diff > 0) remSec = (unsigned long)(diff / 1000UL);
+  }
+
+  char json[512];
   snprintf(json, sizeof(json),
            "{\"internal_c\":%.2f,\"external_c\":%.2f,"
            "\"internal_enabled\":%s,\"external_enabled\":%s,"
            "\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
            "\"override1\":%s,\"override2\":%s,"
            "\"active_errors\":%u,\"acknowledged_errors\":%u,"
-           "\"time_synced\":%s,\"timestamp\":%s}",
+           "\"time_synced\":%s,\"timestamp\":%s,"
+           "\"webui_active\":%s,\"webui_manual\":%s,"
+           "\"webui_remaining_sec\":%lu,\"docker_connected\":%s,"
+           "\"free_heap\":%lu}",
            s.waterTemp, s.externalTemp,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false",
@@ -4083,7 +4122,12 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
            s.overrideRelay2 ? "true" : "false",
            s.activeErrors, s.acknowledgedErrors,
            s.validTimeSync ? "true" : "false",
-           tsBuf);
+           tsBuf,
+           mainWebServerRunning ? "true" : "false",
+           manualWebUiEnabled ? "true" : "false",
+           remSec,
+           dockerConnected ? "true" : "false",
+           (unsigned long)ESP.getFreeHeap());
 
   return httpdSend(req, 200, "application/json", json, HTTPD_RESP_USE_STRLEN, true);
 }
@@ -4092,8 +4136,206 @@ esp_err_t handleApiLogs(httpd_req_t* req) {
   if (!dockerConfig.enabled) {
     return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
   }
+  markCollectorSeen();
   streamLogsJson(req);
   return ESP_OK;
+}
+
+esp_err_t handleApiWebUiOverride(httpd_req_t* req) {
+  if (!dockerConfig.enabled) {
+    return httpdSend(req, 403, "application/json", "{\"error\":\"Docker integration disabled\"}", HTTPD_RESP_USE_STRLEN, true);
+  }
+  markCollectorSeen();
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid request\"}");
+  }
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  if (deserializeJson(doc, body)) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
+  }
+
+  bool enable = doc["enabled"] | false;
+  int durationMin = doc["durationMinutes"] | 0;
+
+  if (enable) {
+    manualWebUiEnabled = true;
+    manualWebUiExpireMs = (durationMin > 0) ? (millis() + (unsigned long)durationMin * 60000UL) : 0;
+    if (!mainWebServerRunning) startMainWebServer();
+    char logBuf[64];
+    if (durationMin > 0) {
+      snprintf(logBuf, sizeof(logBuf), "Port 80 WebUI enabled for %d min", durationMin);
+    } else {
+      snprintf(logBuf, sizeof(logBuf), "Port 80 WebUI enabled (no timeout)");
+    }
+    storeLogEntry(logBuf);
+  } else {
+    manualWebUiEnabled = false;
+    manualWebUiExpireMs = 0;
+    if (dockerConnected && WiFi.status() == WL_CONNECTED && mainWebServerRunning) {
+      stopMainWebServer();
+    }
+    storeLogEntry("Port 80 WebUI override disabled");
+  }
+
+  unsigned long remSec = 0;
+  if (manualWebUiEnabled && manualWebUiExpireMs != 0) {
+    long diff = (long)(manualWebUiExpireMs - millis());
+    if (diff > 0) remSec = (unsigned long)(diff / 1000UL);
+  }
+  char resp[160];
+  snprintf(resp, sizeof(resp),
+           "{\"status\":\"success\",\"webui_active\":%s,\"webui_manual\":%s,\"webui_remaining_sec\":%lu}",
+           mainWebServerRunning ? "true" : "false",
+           manualWebUiEnabled ? "true" : "false",
+           remSec);
+  return httpdSend(req, 200, "application/json", resp, HTTPD_RESP_USE_STRLEN, true);
+}
+
+// Start/Stop Port 80 + WebSocket Server dynamically
+void startMainWebServer() {
+  if (mainWebServerRunning) return;
+
+  httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
+  httpConfig.server_port = 80;
+  httpConfig.ctrl_port = 32768;
+  httpConfig.max_uri_handlers = 76;
+  httpConfig.max_open_sockets = 7;
+  httpConfig.lru_purge_enable = true;
+  httpConfig.stack_size = 8192;
+  httpConfig.core_id = 1;
+
+  if (httpd_start(&httpServer, &httpConfig) == ESP_OK) {
+    static const httpd_uri_t routes[] = {
+      { "/", HTTP_GET, handleRoot, NULL },
+      { "/setup", HTTP_GET, handleSetupPage, NULL },
+      { "/favicon.png", HTTP_GET, handleFavicon, NULL },
+      { "/logs", HTTP_GET, handleLogsPage, NULL },
+      { "/logs/data", HTTP_GET, handleGetLogs, NULL },
+      { "/devicesettings", HTTP_GET, handleDeviceSettingsPage, NULL },
+      { "/tempcontrol", HTTP_GET, handleTempCtrlPage, NULL },
+      { "/tempschedules", HTTP_GET, handleTempSchedulesPage, NULL },
+      { "/mainSchedules", HTTP_GET, handleSchedulesPage, NULL },
+      { "/relay/1", HTTP_GET, handleRelay1, NULL },
+      { "/relay/1", HTTP_POST, handleRelay1, NULL },
+      { "/relay/2", HTTP_GET, handleRelay2, NULL },
+      { "/relay/2", HTTP_POST, handleRelay2, NULL },
+      { "/relay/3", HTTP_GET, handleRelay3, NULL },
+      { "/relay/3", HTTP_POST, handleRelay3, NULL },
+      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
+      { "/backuprestore", HTTP_GET, handleBackupRestorePage, NULL },
+      { "/api/backup", HTTP_GET, handleBackup, NULL },
+      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
+      { "/api/restore", HTTP_POST, handleRestore, NULL },
+      { "/time", HTTP_GET, handleTime, NULL },
+      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
+      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
+      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
+      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
+      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
+      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
+      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
+      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
+      { "/error/clear", HTTP_POST, handleClearError, NULL },
+      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
+      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
+      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
+      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
+      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
+      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
+      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
+      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
+      { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
+      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
+      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
+      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
+      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
+      { "/auto_reboot", HTTP_GET, handleAutoRebootConfigPage, NULL },
+      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
+      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
+      { "/dockerConfig", HTTP_GET, handleDockerConfigPage, NULL },
+      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
+      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
+      { "/theme.js", HTTP_GET, handleThemeJS, NULL },
+      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
+      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
+      { "/authconfig", HTTP_GET, handleAuthConfigPage, NULL },
+      { "/api/authConfig", HTTP_GET, handleGetAuthConfig, NULL },
+      { "/api/authConfig", HTTP_POST, handleSaveAuthConfig, NULL },
+      { "/api/ipAllowlist", HTTP_GET, handleGetIpAllowlist, NULL },
+      { "/api/ipAllowlist", HTTP_POST, handleSaveIpAllowlist, NULL },
+      { "/wifiConfig", HTTP_GET, handleWifiConfigPage, NULL },
+      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
+      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
+      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
+      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
+      { "/ntp_settings", HTTP_GET, handleNtpSettingsPage, NULL },
+      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
+      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
+      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
+      { "/ota", HTTP_GET, handleOtaPage, NULL },
+      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/rollback", HTTP_POST, handleRollback, NULL },
+      { "/api/reboot", HTTP_POST, handleReboot, NULL },
+      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
+      { "/update", HTTP_POST, handleOtaUpload, NULL }
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+      httpd_register_uri_handler(httpServer, &routes[i]);
+    }
+    webSocket.begin();
+    webSocket.onEvent(webSocketEvent);
+    mainWebServerRunning = true;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Port 80 WebUI started (Free heap: %lu B)", (unsigned long)ESP.getFreeHeap());
+    storeLogEntry(msg);
+  }
+}
+
+void stopMainWebServer() {
+  if (!mainWebServerRunning) return;
+  webSocket.disconnect();
+  webSocket.close();
+  if (httpServer != NULL) {
+    httpd_stop(httpServer);
+    httpServer = NULL;
+  }
+  mainWebServerRunning = false;
+  char msg[112];
+  snprintf(msg, sizeof(msg), "Port 80 WebUI stopped (Free heap: %lu B, Max alloc: %lu B)",
+           (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+  storeLogEntry(msg);
+}
+
+void updateMainWebServerLifecycle() {
+  // Always keep Port 80 up when Docker integration is disabled or in AP/disconnected setup mode
+  if (!dockerConfig.enabled || WiFi.status() != WL_CONNECTED) {
+    if (!mainWebServerRunning) startMainWebServer();
+    return;
+  }
+
+  // Expire timed manual override if configured
+  if (manualWebUiEnabled && manualWebUiExpireMs != 0 && (long)(millis() - manualWebUiExpireMs) >= 0) {
+    manualWebUiEnabled = false;
+    manualWebUiExpireMs = 0;
+    storeLogEntry("Manual Port 80 WebUI override expired");
+  }
+
+  bool graceElapsed = (millis() - bootStartMs >= COLLECTOR_TIMEOUT_MS);
+  if (collectorEverSeen) {
+    dockerConnected = ((millis() - lastCollectorSeenMs) < COLLECTOR_TIMEOUT_MS);
+  } else {
+    dockerConnected = false;
+  }
+
+  bool shouldRunPort80 = manualWebUiEnabled || (collectorEverSeen ? !dockerConnected : graceElapsed);
+  if (shouldRunPort80 && !mainWebServerRunning) {
+    startMainWebServer();
+  } else if (!shouldRunPort80 && mainWebServerRunning) {
+    stopMainWebServer();
+  }
 }
 
 // --- Setup ---
@@ -4258,105 +4500,16 @@ void setup() {
     }
   }
 
-  // Start ESP-IDF esp_http_server (Port 80) — zero-heap request body handling
-  httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
-  httpConfig.server_port = 80;
-  httpConfig.ctrl_port = 32768;
-  httpConfig.max_uri_handlers = 76;
-  httpConfig.max_open_sockets = 7;
-  httpConfig.lru_purge_enable = true;
-  httpConfig.stack_size = 8192;
-  httpConfig.core_id = 1;
+  bootStartMs = millis();
 
-  if (httpd_start(&httpServer, &httpConfig) == ESP_OK) {
-    static const httpd_uri_t routes[] = {
-      { "/", HTTP_GET, handleRoot, NULL },
-      { "/setup", HTTP_GET, handleSetupPage, NULL },
-      { "/favicon.png", HTTP_GET, handleFavicon, NULL },
-      { "/logs", HTTP_GET, handleLogsPage, NULL },
-      { "/logs/data", HTTP_GET, handleGetLogs, NULL },
-      { "/devicesettings", HTTP_GET, handleDeviceSettingsPage, NULL },
-      { "/tempcontrol", HTTP_GET, handleTempCtrlPage, NULL },
-      { "/tempschedules", HTTP_GET, handleTempSchedulesPage, NULL },
-      { "/mainSchedules", HTTP_GET, handleSchedulesPage, NULL },
-      { "/relay/1", HTTP_GET, handleRelay1, NULL },
-      { "/relay/1", HTTP_POST, handleRelay1, NULL },
-      { "/relay/2", HTTP_GET, handleRelay2, NULL },
-      { "/relay/2", HTTP_POST, handleRelay2, NULL },
-      { "/relay/3", HTTP_GET, handleRelay3, NULL },
-      { "/relay/3", HTTP_POST, handleRelay3, NULL },
-      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
-      { "/backuprestore", HTTP_GET, handleBackupRestorePage, NULL },
-      { "/api/backup", HTTP_GET, handleBackup, NULL },
-      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
-      { "/api/restore", HTTP_POST, handleRestore, NULL },
-      { "/time", HTTP_GET, handleTime, NULL },
-      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
-      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
-      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
-      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
-      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
-      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
-      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
-      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
-      { "/error/clear", HTTP_POST, handleClearError, NULL },
-      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
-      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
-      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
-      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
-      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
-      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
-      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
-      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
-      { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
-      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
-      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
-      { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
-      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
-      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
-      { "/auto_reboot", HTTP_GET, handleAutoRebootConfigPage, NULL },
-      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
-      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
-      { "/dockerConfig", HTTP_GET, handleDockerConfigPage, NULL },
-      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
-      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
-      { "/theme.js", HTTP_GET, handleThemeJS, NULL },
-      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
-      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
-      { "/authconfig", HTTP_GET, handleAuthConfigPage, NULL },
-      { "/api/authConfig", HTTP_GET, handleGetAuthConfig, NULL },
-      { "/api/authConfig", HTTP_POST, handleSaveAuthConfig, NULL },
-      { "/api/ipAllowlist", HTTP_GET, handleGetIpAllowlist, NULL },
-      { "/api/ipAllowlist", HTTP_POST, handleSaveIpAllowlist, NULL },
-      { "/wifiConfig", HTTP_GET, handleWifiConfigPage, NULL },
-      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
-      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
-      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
-      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
-      { "/ntp_settings", HTTP_GET, handleNtpSettingsPage, NULL },
-      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
-      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
-      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
-      { "/ota", HTTP_GET, handleOtaPage, NULL },
-      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
-      { "/api/rollback", HTTP_POST, handleRollback, NULL },
-      { "/api/reboot", HTTP_POST, handleReboot, NULL },
-      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
-      { "/update", HTTP_POST, handleOtaUpload, NULL }
-    };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-      httpd_register_uri_handler(httpServer, &routes[i]);
-    }
-  }
-
-  // Collector API server (Port 82)
+  // Collector API server (Port 82) — always active with full JSON/control API
   httpd_config_t apiConfig = HTTPD_DEFAULT_CONFIG();
   apiConfig.server_port = 82;
   apiConfig.ctrl_port = 32769;
-  apiConfig.max_uri_handlers = 8;
-  apiConfig.max_open_sockets = 4;
+  apiConfig.max_uri_handlers = 64;
+  apiConfig.max_open_sockets = 6;
   apiConfig.lru_purge_enable = true;
-  apiConfig.stack_size = 6144;
+  apiConfig.stack_size = 8192;
   apiConfig.core_id = 1;
 
   if (httpd_start(&apiHttpServer, &apiConfig) == ESP_OK) {
@@ -4364,16 +4517,69 @@ void setup() {
       { "/api/status", HTTP_GET, handleApiStatus, NULL },
       { "/api/logs", HTTP_GET, handleApiLogs, NULL },
       { "/api/ping", HTTP_GET, handleApiPing, NULL },
-      { "/api/errors/clear", HTTP_POST, handleApiClearError, NULL }
+      { "/api/errors/clear", HTTP_POST, handleApiClearError, NULL },
+      { "/api/webui/override", HTTP_POST, handleApiWebUiOverride, NULL },
+      { "/relay/1", HTTP_GET, handleRelay1, NULL },
+      { "/relay/1", HTTP_POST, handleRelay1, NULL },
+      { "/relay/2", HTTP_GET, handleRelay2, NULL },
+      { "/relay/2", HTTP_POST, handleRelay2, NULL },
+      { "/relay/3", HTTP_GET, handleRelay3, NULL },
+      { "/relay/3", HTTP_POST, handleRelay3, NULL },
+      { "/relay/status", HTTP_GET, handleRelayStatus, NULL },
+      { "/relay/oneclick", HTTP_POST, handleOneClickLight, NULL },
+      { "/api/feeding_mode", HTTP_POST, handleFeedingModeToggle, NULL },
+      { "/error/clear", HTTP_POST, handleClearError, NULL },
+      { "/error/status", HTTP_GET, handleGetErrorStatus, NULL },
+      { "/schedules", HTTP_GET, handleGetSchedules, NULL },
+      { "/schedule/add", HTTP_POST, handleAddSchedule, NULL },
+      { "/schedule/edit", HTTP_POST, handleEditSchedule, NULL },
+      { "/schedule/delete", HTTP_DELETE, handleDeleteSchedule, NULL },
+      { "/schedule/update", HTTP_POST, handleUpdateSchedule, NULL },
+      { "/temp-schedules", HTTP_GET, handleGetTemporarySchedules, NULL },
+      { "/temp-schedule/add", HTTP_POST, handleAddTemporarySchedule, NULL },
+      { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
+      { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
+      { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
+      { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
+      { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },
+      { "/time", HTTP_GET, handleTime, NULL },
+      { "/api/sync_time", HTTP_POST, handleSyncTime, NULL },
+      { "/api/sync_ntp", HTTP_POST, handleSyncNTP, NULL },
+      { "/api/ntpConfig", HTTP_GET, handleGetNtpConfig, NULL },
+      { "/api/ntpConfig", HTTP_POST, handleSetNtpConfig, NULL },
+      { "/api/testNtp", HTTP_POST, handleTestNtp, NULL },
+      { "/api/auto_reboot", HTTP_GET, handleGetAutoRebootConfig, NULL },
+      { "/api/auto_reboot", HTTP_POST, handleSaveAutoRebootConfig, NULL },
+      { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
+      { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
+      { "/api/dockerConfig", HTTP_GET, handleGetDockerConfig, NULL },
+      { "/api/dockerConfig", HTTP_POST, handleSaveDockerConfig, NULL },
+      { "/api/themeConfig", HTTP_GET, handleGetThemeConfig, NULL },
+      { "/api/themeConfig", HTTP_POST, handleSaveThemeConfig, NULL },
+      { "/api/wifi/scan", HTTP_GET, handleWifiScan, NULL },
+      { "/api/wifi/config", HTTP_GET, handleGetWifiConfig, NULL },
+      { "/api/wifi/config", HTTP_POST, handleSaveWifiConfig, NULL },
+      { "/api/wifi/status", HTTP_GET, handleGetWifiStatus, NULL },
+      { "/api/backup", HTTP_GET, handleBackup, NULL },
+      { "/api/restore/check", HTTP_POST, handleRestoreCheck, NULL },
+      { "/api/restore", HTTP_POST, handleRestore, NULL },
+      { "/api/ota_status", HTTP_GET, handleOtaStatus, NULL },
+      { "/api/rollback", HTTP_POST, handleRollback, NULL },
+      { "/api/reboot", HTTP_POST, handleReboot, NULL },
+      { "/api/reset", HTTP_POST, handleFactoryReset, NULL },
+      { "/update", HTTP_POST, handleOtaUpload, NULL }
     };
     for (size_t i = 0; i < sizeof(apiRoutes) / sizeof(apiRoutes[0]); i++) {
       httpd_register_uri_handler(apiHttpServer, &apiRoutes[i]);
     }
   }
 
-  // WebSockets server
-  webSocket.begin();
-  webSocket.onEvent(webSocketEvent);
+  // Start Port 80 immediately only if Docker integration is disabled or in AP/disconnected setup mode;
+  // otherwise wait up to 90s (3 x 30s ping) for the Docker collector before starting Port 80.
+  if (!dockerConfig.enabled || WiFi.status() != WL_CONNECTED) {
+    startMainWebServer();
+  }
 
   // Pin FreeRTOS tasks to cores cleanly:
   // Core 0: Sensor polling, AP DNS, RTC sync, Email worker
@@ -4566,7 +4772,10 @@ void mainControlLoop(void* parameter) {
   unsigned long lastOledScheduleCheck = 0;
 
   for (;;) {
-    webSocket.loop();
+    updateMainWebServerLifecycle();
+    if (mainWebServerRunning) {
+      webSocket.loop();
+    }
     resetWatchdog();
 
     // Check physical hardware overrides

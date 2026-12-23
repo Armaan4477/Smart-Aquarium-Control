@@ -17,7 +17,7 @@ ESP32_PASS = "Admin"
 POLL_STATUS_INTERVAL = 60   # seconds  — temperature + relay/uptime (db save)
 POLL_LOGS_INTERVAL   = 60   # seconds  — system logs
 POLL_ERROR_INTERVAL  = 30   # seconds  — error checking & email alerts
-PING_INTERVAL        = 10   # seconds  — health check ping
+PING_INTERVAL        = 30   # seconds  — health check ping (ESP32 3x = 90s timeout)
 
 # ── Data retention ─────────────────────────────────────────────────────────
 RETENTION_DAYS = 30          # purge records older than this

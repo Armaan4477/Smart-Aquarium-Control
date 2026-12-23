@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auth &amp; IP Allowlist - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Auth &amp; IP Allowlist</h1>
+                <p>Docker WebUI authentication &amp; IP allowlist (stored locally in SQLite)</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <h3>Docker WebUI Authentication</h3>
+            <div class="checkbox-row">
+                <input type="checkbox" id="authEnabled">
+                <label for="authEnabled" style="margin:0;">Require HTTP Basic Auth (for IPs not in allowlist)</label>
+            </div>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="authUser">Username</label>
+                    <input type="text" id="authUser" maxlength="31">
+                </div>
+                <div class="form-group">
+                    <label for="authPass">New Password (leave blank to keep current)</label>
+                    <input type="password" id="authPass" maxlength="31">
+                </div>
+            </div>
+            <button class="btn" onclick="saveAuth()">Save Auth Settings</button>
+        </div>
+
+        <div class="card">
+            <h3>IP Allowlist (Bypass Auth)</h3>
+            <p style="font-size:0.9rem; color:var(--text-light); margin-bottom:12px;">
+                Your current IP: <strong id="myIp">--</strong>
+                <button class="btn btn-sm btn-secondary" style="margin-left:8px;" onclick="useMyIp()">Use My IP</button>
+            </p>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="newIp">IP Address</label>
+                    <input type="text" id="newIp" placeholder="e.g. 192.168.1.50">
+                </div>
+                <div class="form-group">
+                    <label for="newNote">Note / Label</label>
+                    <input type="text" id="newNote" placeholder="e.g. My Laptop">
+                </div>
+            </div>
+            <div class="actions-row" style="margin-bottom:16px;">
+                <button class="btn btn-sm" onclick="addIp()">Add IP to List</button>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>IP Address</th>
+                        <th>Note</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody id="ipBody"></tbody>
+            </table>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        let allowlist = [];
+        let detectedIp = '';
+
+        function renderList() {
+            const body = document.getElementById('ipBody');
+            body.innerHTML = '';
+            allowlist.forEach((item, idx) => {
+                const tr = document.createElement('tr');
+                tr.innerHTML = '<td></td><td></td><td><button class="btn btn-sm btn-danger">Remove</button></td>';
+                tr.children[0].textContent = item.ip;
+                tr.children[1].textContent = item.note || '';
+                tr.querySelector('button').onclick = async () => {
+                    const prev = allowlist.slice();
+                    allowlist.splice(idx, 1);
+                    renderList();
+                    const ok = await saveAllowlist('IP removed');
+                    if (!ok) { allowlist = prev; renderList(); }
+                };
+                body.appendChild(tr);
+            });
+        }
+
+        async function loadAll() {
+            try {
+                const [auth, list] = await Promise.all([
+                    apiJson('/api/authConfig'),
+                    apiJson('/api/ipAllowlist')
+                ]);
+                document.getElementById('authEnabled').checked = !!auth.enabled;
+                document.getElementById('authUser').value = auth.username || 'Admin';
+                detectedIp = auth.clientIp || '';
+                document.getElementById('myIp').textContent = detectedIp || 'Unknown';
+                allowlist = Array.isArray(list) ? list : [];
+                renderList();
+            } catch (err) {
+                showToast('Failed to load: ' + err.message, 'error');
+            }
+        }
+
+        function useMyIp() {
+            if (detectedIp) document.getElementById('newIp').value = detectedIp;
+        }
+
+        async function addIp() {
+            const ip = document.getElementById('newIp').value.trim();
+            const note = document.getElementById('newNote').value.trim();
+            if (!ip) return showToast('Enter an IP address', 'error');
+            if (allowlist.some(x => x.ip === ip)) return showToast('IP already in list', 'error');
+            const prev = allowlist.slice();
+            allowlist.push({ ip, note });
+            renderList();
+            const ok = await saveAllowlist('IP added & saved');
+            if (ok) {
+                document.getElementById('newIp').value = '';
+                document.getElementById('newNote').value = '';
+            } else {
+                allowlist = prev;
+                renderList();
+            }
+        }
+
+        async function saveAuth() {
+            try {
+                await apiJson('/api/authConfig', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        enabled: document.getElementById('authEnabled').checked,
+                        username: document.getElementById('authUser').value.trim(),
+                        password: document.getElementById('authPass').value
+                    })
+                });
+                document.getElementById('authPass').value = '';
+                showToast('Docker auth settings saved', 'success');
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+            }
+        }
+
+        async function saveAllowlist(msg) {
+            try {
+                await apiJson('/api/ipAllowlist', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(allowlist)
+                });
+                showToast(msg || 'IP allowlist saved', 'success');
+                return true;
+            } catch (err) {
+                showToast('Failed: ' + err.message, 'error');
+                return false;
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadAll);
+    </script>
+</body>
+</html>

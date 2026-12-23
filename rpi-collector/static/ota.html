@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Firmware Update (OTA) - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Firmware Update (OTA)</h1>
+                <p>Upload new ESP32 firmware or roll back partition</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <h3>Current Firmware</h3>
+            <div class="relay-row"><span>Firmware Version</span><strong id="fwVer">--</strong></div>
+            <div class="relay-row"><span>Build Date</span><strong id="fwDate">--</strong></div>
+            <div class="relay-row"><span>Rollback Available</span><strong id="canRollback">--</strong></div>
+            <div style="margin-top:12px;">
+                <button id="rollbackBtn" class="btn btn-warning hidden" onclick="doRollback()">Rollback Previous Firmware</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>Upload Firmware (.bin)</h3>
+            <div class="form-group">
+                <label for="binFile">Select .bin File</label>
+                <input type="file" id="binFile" accept=".bin">
+            </div>
+            <button id="uploadBtn" class="btn" onclick="uploadFirmware()">Upload &amp; Flash</button>
+            <p id="otaMsg" style="margin-top:12px; color:var(--text-light);"></p>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        async function loadOtaStatus() {
+            try {
+                const d = await apiJson('/api/esp32/ota_status');
+                document.getElementById('fwVer').textContent = d.version || '--';
+                document.getElementById('fwDate').textContent = d.date || '--';
+                document.getElementById('canRollback').textContent = d.canRollback ? 'Yes' : 'No';
+                document.getElementById('rollbackBtn').classList.toggle('hidden', !d.canRollback);
+            } catch (err) {
+                showToast('Failed to load OTA status: ' + err.message, 'error');
+            }
+        }
+
+        async function uploadFirmware() {
+            const file = document.getElementById('binFile').files[0];
+            if (!file || !file.name.endsWith('.bin')) {
+                return showToast('Please select a valid .bin file', 'error');
+            }
+            const btn = document.getElementById('uploadBtn');
+            btn.disabled = true;
+            document.getElementById('otaMsg').textContent = 'Uploading firmware via port 82... please wait.';
+            try {
+                const fd = new FormData();
+                fd.append('update', file);
+                const res = await fetch('/api/esp32/update', { method: 'POST', body: fd });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                document.getElementById('otaMsg').textContent = 'Upload complete! ESP32 is rebooting.';
+                showToast('Firmware updated successfully', 'success');
+            } catch (err) {
+                document.getElementById('otaMsg').textContent = 'Upload failed: ' + err.message;
+                showToast('OTA failed: ' + err.message, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        async function doRollback() {
+            if (!confirm('Roll back to the previous firmware and reboot?')) return;
+            try {
+                await apiJson('/api/esp32/rollback', { method: 'POST' });
+                showToast('Rollback triggered! ESP32 is rebooting.', 'success');
+            } catch (err) {
+                showToast('Rollback failed: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadOtaStatus);
+    </script>
+</body>
+</html>

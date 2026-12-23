@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auto-Reboot - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Auto-Reboot Configuration</h1>
+                <p>Schedule automatic periodic ESP32 restarts</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <h3>Reboot Schedule</h3>
+            <div class="checkbox-row">
+                <input type="checkbox" id="rbEnabled">
+                <label for="rbEnabled" style="margin:0;">Enable Auto-Reboot</label>
+            </div>
+            <div class="form-group">
+                <label for="rbTime">Reboot Time</label>
+                <input type="time" id="rbTime">
+            </div>
+            <div class="form-group">
+                <label>Days</label>
+                <div class="days-grid" id="daysGrid"></div>
+            </div>
+            <button class="btn" onclick="saveAutoReboot()">Save Auto-Reboot</button>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+        function initDays() {
+            const g = document.getElementById('daysGrid');
+            dayNames.forEach((d, i) => {
+                const lbl = document.createElement('label');
+                lbl.className = 'day-chip';
+                lbl.innerHTML = `<input type="checkbox" class="dayCb" value="${i}"> ${d}`;
+                g.appendChild(lbl);
+            });
+        }
+
+        async function loadAutoReboot() {
+            try {
+                const d = await apiJson('/api/esp32/auto_reboot');
+                document.getElementById('rbEnabled').checked = !!d.enabled;
+                document.getElementById('rbTime').value = String(d.hour ?? 3).padStart(2, '0') + ':' + String(d.minute ?? 0).padStart(2, '0');
+                document.querySelectorAll('.dayCb').forEach((cb, i) => { cb.checked = !!(d.days && d.days[i]); });
+            } catch (err) {
+                showToast('Failed to load: ' + err.message, 'error');
+            }
+        }
+
+        async function saveAutoReboot() {
+            const t = (document.getElementById('rbTime').value || '03:00').split(':');
+            const params = new URLSearchParams();
+            params.set('enabled', document.getElementById('rbEnabled').checked ? '1' : '0');
+            params.set('hour', parseInt(t[0], 10));
+            params.set('minute', parseInt(t[1], 10));
+            document.querySelectorAll('.dayCb').forEach((cb, i) => {
+                if (cb.checked) params.set('day' + i, '1');
+            });
+            try {
+                await apiJson('/api/esp32/auto_reboot', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: params.toString()
+                });
+                showToast('Auto-reboot saved', 'success');
+            } catch (err) {
+                showToast('Failed to save: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => { initDays(); loadAutoReboot(); });
+    </script>
+</body>
+</html>

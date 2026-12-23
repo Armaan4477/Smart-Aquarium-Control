@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Temp Control &amp; Calibration - Aquarium Control</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-bar">
+            <div class="header-title">
+                <h1>Temp Control &amp; Calibration</h1>
+                <p>Enable sensors and calibrate temperature offsets</p>
+            </div>
+            <div class="header-controls">
+                <a href="/devicesettings" class="btn btn-header btn-sm">Back to Settings</a>
+                <button class="btn btn-header btn-sm" onclick="toggleTheme()">Theme</button>
+            </div>
+        </div>
+    </header>
+    <div class="container">
+        <div class="card">
+            <div class="header-actions">
+                <h3 style="margin-bottom:0;">Live Sensor Readings</h3>
+                <button class="btn btn-sm btn-secondary" onclick="loadRaw()">Refresh Readings</button>
+            </div>
+            <div class="grid-2">
+                <div class="metric-box">
+                    <span class="metric-label">Water (Raw / Calibrated)</span>
+                    <span class="metric-value" id="waterRaw">--</span>
+                </div>
+                <div class="metric-box">
+                    <span class="metric-label">Ambient (Raw / Calibrated)</span>
+                    <span class="metric-value" id="extRaw">--</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>Calibration Settings</h3>
+            <div class="checkbox-row">
+                <input type="checkbox" id="intEnabled">
+                <label for="intEnabled" style="margin:0;">Enable Water Sensor</label>
+            </div>
+            <div class="form-group">
+                <label for="intOffset">Water Offset (°C)</label>
+                <input type="number" step="0.1" id="intOffset">
+            </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="extEnabled">
+                <label for="extEnabled" style="margin:0;">Enable Ambient Sensor</label>
+            </div>
+            <div class="form-group">
+                <label for="extOffset">Ambient Offset (°C)</label>
+                <input type="number" step="0.1" id="extOffset">
+            </div>
+            <button class="btn" onclick="saveCal()">Save Calibration</button>
+        </div>
+    </div>
+    <div id="toast"></div>
+    <script>
+        async function loadSettings() {
+            try {
+                const d = await apiJson('/api/esp32/calibration/settings');
+                document.getElementById('intEnabled').checked = !!d.internalEnabled;
+                document.getElementById('extEnabled').checked = !!d.externalEnabled;
+                document.getElementById('intOffset').value = d.internalOffset ?? 0;
+                document.getElementById('extOffset').value = d.externalOffset ?? 0;
+            } catch (err) {
+                showToast('Failed to load calibration: ' + err.message, 'error');
+            }
+        }
+
+        async function loadRaw() {
+            try {
+                const d = await apiJson('/api/esp32/temperature/raw');
+                document.getElementById('waterRaw').textContent =
+                    (d.internalRaw !== undefined ? Number(d.internalRaw).toFixed(2) : '--') + ' / ' +
+                    (d.internalCalibrated !== undefined ? Number(d.internalCalibrated).toFixed(2) : '--') + '°C';
+                document.getElementById('extRaw').textContent =
+                    (d.externalRaw !== undefined ? Number(d.externalRaw).toFixed(2) : '--') + ' / ' +
+                    (d.externalCalibrated !== undefined ? Number(d.externalCalibrated).toFixed(2) : '--') + '°C';
+            } catch (err) {
+                showToast('Failed to load raw temps: ' + err.message, 'error');
+            }
+        }
+
+        async function saveCal() {
+            try {
+                await apiJson('/api/esp32/calibration/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        internalEnabled: document.getElementById('intEnabled').checked,
+                        externalEnabled: document.getElementById('extEnabled').checked,
+                        internalOffset: parseFloat(document.getElementById('intOffset').value || '0'),
+                        externalOffset: parseFloat(document.getElementById('extOffset').value || '0')
+                    })
+                });
+                showToast('Calibration saved', 'success');
+                loadRaw();
+            } catch (err) {
+                showToast('Failed to save: ' + err.message, 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => { loadSettings(); loadRaw(); });
+    </script>
+</body>
+</html>

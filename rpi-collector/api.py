@@ -2,7 +2,9 @@
 api.py — Flask REST API for querying stored aquarium data
 Runs on port 5050 (configurable in config.py).
 """
+import base64
 import datetime
+import hashlib
 import logging
 import re
 
@@ -16,132 +18,413 @@ import requests
 log = logging.getLogger(__name__)
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 
-# ── frontend & proxy ───────────────────────────────────────────────────────
+
+# ── Docker-local Auth & IP Allowlist Middleware (SQLite-backed) ─────────────
+
+def _get_client_ip() -> str:
+    fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    ip = fwd or (request.remote_addr or "")
+    if ip.startswith("::ffff:"):
+        ip = ip[7:]
+    return ip
+
+
+def _hash_password(pw: str) -> str:
+    return hashlib.sha256(pw.encode("utf-8")).hexdigest()
+
+
+@app.before_request
+def check_docker_auth():
+    if request.path.startswith("/static/") or request.path in ("/health", "/favicon.ico"):
+        return None
+    if db.get_state("docker_auth_enabled", "false") != "true":
+        return None
+
+    client_ip = _get_client_ip()
+    allowlist = db.get_ip_allowlist()
+    if any(entry["ip"] == client_ip for entry in allowlist):
+        return None
+
+    auth_hdr = request.headers.get("Authorization", "")
+    if auth_hdr.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth_hdr[6:]).decode("utf-8", errors="ignore")
+            user, pw = decoded.split(":", 1)
+            stored_user = db.get_state("docker_auth_username", "Admin")
+            stored_hash = db.get_state("docker_auth_password_hash", _hash_password("Admin"))
+            if user == stored_user and _hash_password(pw) == stored_hash:
+                return None
+        except Exception:
+            pass
+
+    return Response(
+        "Unauthorized",
+        401,
+        {"WWW-Authenticate": 'Basic realm="Smart Aquarium Control"'},
+    )
+
+
+# ── Multi-page HTML routes (matching ESP32 WebUI structure) ────────────────
 
 @app.route("/")
 def index():
     return app.send_static_file("index.html")
 
+
+@app.route("/devicesettings")
+def page_devicesettings():
+    return app.send_static_file("devicesettings.html")
+
+
+@app.route("/mainSchedules")
+def page_main_schedules():
+    return app.send_static_file("main_schedules.html")
+
+
+@app.route("/tempschedules")
+def page_temp_schedules():
+    return app.send_static_file("tempschedules.html")
+
+
+@app.route("/tempcontrol")
+def page_temp_control():
+    return app.send_static_file("tempcontrol.html")
+
+
+@app.route("/displayctrl")
+def page_display_ctrl():
+    return app.send_static_file("displayctrl.html")
+
+
+@app.route("/emailConfig")
+def page_email_config():
+    return app.send_static_file("email_config.html")
+
+
+@app.route("/dockerConfig")
+def page_docker_config():
+    return app.send_static_file("docker_config.html")
+
+
+@app.route("/backuprestore")
+def page_backup_restore():
+    return app.send_static_file("backup_restore.html")
+
+
+@app.route("/ota")
+def page_ota():
+    return app.send_static_file("ota.html")
+
+
+@app.route("/auto_reboot")
+def page_auto_reboot():
+    return app.send_static_file("auto_reboot.html")
+
+
+@app.route("/authconfig")
+def page_auth_config():
+    return app.send_static_file("auth_config.html")
+
+
+@app.route("/wifiConfig")
+def page_wifi_config():
+    return app.send_static_file("wifi_config.html")
+
+
+@app.route("/ntp_settings")
+def page_ntp_settings():
+    return app.send_static_file("ntp_settings.html")
+
+
 @app.route("/api/config")
 def get_config():
     """Return frontend-needed configuration."""
-    return jsonify({"esp32_ip": config.ESP32_IP})
+    return jsonify({"esp32_ip": config.ESP32_IP, "esp32_port": config.ESP32_PORT})
 
 
-def _rewrite_esp32_html(html: str) -> str:
-    """
-    Rewrite relative URL references in ESP32-served HTML so that all
-    internal navigation and fetch() calls route through /proxy/ instead of
-    hitting the ESP32 directly from the browser.
+# ── Docker-local Auth & IP Allowlist API (never hits ESP32) ────────────────
 
-    This is necessary because the Docker WebUI is served over HTTPS via a
-    reverse proxy, and Chrome's Private Network Access (PNA) policy blocks
-    direct browser-to-ESP32 (192.168.x.x) connections from secure contexts.
-    By proxying page content and rewriting URLs, every request stays within
-    the Docker host's network — no PNA preflight issues.
-    """
-    esp32_base = f"http://{config.ESP32_IP}"
-
-    # 1. Inject <base> tag so any URLs we miss still resolve via proxy origin
-    #    (placed right after <head> as a safety net).
-    html = re.sub(
-        r'(<head[^>]*>)',
-        r'\1<base href="/proxy/">',
-        html, count=1, flags=re.IGNORECASE
-    )
-
-    # 2. Rewrite absolute ESP32 URLs (e.g. http://192.168.x.x/path) → /proxy/path
-    html = html.replace(esp32_base, '/proxy')
-
-    # 3. Rewrite JS navigation patterns:
-    #    window.location.href = '/path'  →  window.location.href = '/proxy/path'
-    html = re.sub(
-        r"(window\.location\.href\s*=\s*['\x22])/((?!proxy/)[^'\x22]*)",
-        r'\g<1>/proxy/\2',
-        html
-    )
-
-    # 4. Rewrite fetch('/path', ...) → fetch('/proxy/path', ...)
-    html = re.sub(
-        r"(fetch\(['\x22])/((?!proxy/)[^'\x22]*)",
-        r'\g<1>/proxy/\2',
-        html
-    )
-
-    # 5. Rewrite href="/path" attributes → href="/proxy/path"
-    html = re.sub(
-        r'(href=["\'])/((?!proxy/)[^"\'])',
-        r'\g<1>/proxy/\2',
-        html
-    )
-
-    # 6. Rewrite action="/path" form attributes → action="/proxy/path"
-    html = re.sub(
-        r'(action=["\'])/((?!proxy/)[^"\'])',
-        r'\g<1>/proxy/\2',
-        html
-    )
-
-    # 7. Rewrite src="/path" attributes → src="/proxy/path"
-    html = re.sub(
-        r'(src=["\'])/((?!proxy/)[^"\'])',
-        r'\g<1>/proxy/\2',
-        html
-    )
-
-    return html
+@app.get("/api/authConfig")
+def get_docker_auth_config():
+    return jsonify({
+        "enabled": db.get_state("docker_auth_enabled", "false") == "true",
+        "username": db.get_state("docker_auth_username", "Admin"),
+        "clientIp": _get_client_ip(),
+    })
 
 
-@app.route("/proxy/<path:subpath>", methods=["GET", "POST", "DELETE"])
-def proxy(subpath):
-    """Forward requests to the ESP32 main web server (port 80).
+@app.post("/api/authConfig")
+def save_docker_auth_config():
+    data = request.json or {}
+    enabled = bool(data.get("enabled", False))
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    if enabled and (not username or len(username) >= 32):
+        return jsonify({"error": "Invalid username"}), 400
+    db.set_state("docker_auth_enabled", "true" if enabled else "false")
+    if username:
+        db.set_state("docker_auth_username", username)
+    if password:
+        if len(password) >= 32:
+            return jsonify({"error": "Password too long"}), 400
+        db.set_state("docker_auth_password_hash", _hash_password(password))
+    elif db.get_state("docker_auth_password_hash") is None:
+        db.set_state("docker_auth_password_hash", _hash_password("Admin"))
+    return jsonify({"status": "success"})
 
-    For HTML page responses the body is rewritten so that all relative
-    internal links and fetch() API calls are redirected back through this
-    proxy endpoint — preventing browser Private Network Access (PNA) blocks
-    that occur when the WebUI is served over HTTPS.
-    """
-    esp32_url = f"http://{config.ESP32_IP}:80/{subpath}"
+
+@app.get("/api/ipAllowlist")
+def get_docker_ip_allowlist():
+    return jsonify(db.get_ip_allowlist())
+
+
+@app.post("/api/ipAllowlist")
+def save_docker_ip_allowlist():
+    data = request.json
+    if not isinstance(data, list):
+        return jsonify({"error": "Expected JSON array"}), 400
+    db.set_ip_allowlist(data)
+    return jsonify({"success": True})
+
+
+# ── Dedicated ESP32 Port 82 Forwarding (On-Demand Only) ────────────────────
+
+def _esp32_forward(esp32_path: str, method: str = None, timeout: int = None):
+    method = method or request.method
+    timeout = timeout or config.REQUEST_TIMEOUT
+    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}{esp32_path}"
     try:
-        if request.method == "GET":
-            resp = requests.get(esp32_url, params=request.args, timeout=10)
-        elif request.method == "POST":
-            # Forward both JSON and form data
-            if request.is_json:
-                resp = requests.post(esp32_url, json=request.json, timeout=10)
+        if method == "GET":
+            resp = requests.get(url, params=request.args, timeout=timeout)
+        elif method == "POST":
+            if request.files and "update" in request.files:
+                f = request.files["update"]
+                resp = requests.post(
+                    url,
+                    files={"update": (f.filename or "firmware.bin", f.stream, f.mimetype or "application/octet-stream")},
+                    timeout=120,
+                )
+            elif request.is_json:
+                resp = requests.post(url, json=request.get_json(silent=True), timeout=timeout)
+            elif request.form:
+                resp = requests.post(url, data=request.form, timeout=timeout)
             else:
-                resp = requests.post(esp32_url, data=request.form, timeout=10)
-            
-            # Immediately poll the ESP32 status after any POST so the local DB is up-to-date
-            # for any subsequent frontend refresh.
-            if resp.ok:
-                try:
-                    collector._poll_status()
-                except Exception as e:
-                    log.error(f"Force poll failed: {e}")
-        elif request.method == "DELETE":
-            resp = requests.delete(esp32_url, params=request.args, timeout=10)
+                resp = requests.post(url, data=request.get_data(), headers={"Content-Type": request.content_type or "application/json"}, timeout=timeout)
+        elif method == "DELETE":
+            resp = requests.delete(url, params=request.args, timeout=timeout)
+        else:
+            return jsonify({"error": "Method not allowed"}), 405
 
-        content_type = resp.headers.get('Content-Type', '')
-
-        # The ESP32 does not typically specify a charset, so requests defaults to ISO-8859-1.
-        # Force UTF-8 so characters like the degree symbol (°) render correctly.
-        resp.encoding = 'utf-8'
-
-        # For HTML responses rewrite URLs so all sub-requests stay in-proxy.
-        if 'text/html' in content_type:
-            rewritten = _rewrite_esp32_html(resp.text)
-            return Response(rewritten, status=resp.status_code, content_type='text/html; charset=utf-8')
-
-        # For JSON responses return a parsed jsonify.
-        try:
-            return jsonify(resp.json()), resp.status_code
-        except ValueError:
-            return resp.text, resp.status_code
-            
+        resp.encoding = "utf-8"
+        if "application/json" in resp.headers.get("Content-Type", ""):
+            try:
+                return jsonify(resp.json()), resp.status_code
+            except ValueError:
+                pass
+        return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "text/plain"))
     except requests.exceptions.RequestException as e:
-        log.error(f"Proxy error to {esp32_url}: {e}")
-        return jsonify({"error": "ESP32 unreachable or timed out."}), 502
+        log.error("ESP32 Port 82 error (%s %s): %s", method, esp32_path, e)
+        return jsonify({"error": "ESP32 unreachable or timed out"}), 502
+
+
+@app.get("/api/esp32/status")
+def esp32_status():
+    return _esp32_forward("/api/status", "GET")
+
+
+@app.post("/api/esp32/webui")
+def esp32_webui_override():
+    return _esp32_forward("/api/webui/override", "POST")
+
+
+@app.route("/api/esp32/relay/<int:num>", methods=["GET", "POST"])
+def esp32_relay(num):
+    return _esp32_forward(f"/relay/{num}")
+
+
+@app.post("/api/esp32/relay/oneclick")
+def esp32_oneclick():
+    return _esp32_forward("/relay/oneclick", "POST")
+
+
+@app.post("/api/esp32/feeding_mode")
+def esp32_feeding_mode():
+    return _esp32_forward("/api/feeding_mode", "POST")
+
+
+@app.post("/api/esp32/error/clear")
+def esp32_error_clear():
+    return _esp32_forward("/error/clear", "POST")
+
+
+@app.get("/api/esp32/schedules")
+def esp32_schedules():
+    return _esp32_forward("/schedules", "GET")
+
+
+@app.post("/api/esp32/schedule/add")
+def esp32_schedule_add():
+    return _esp32_forward("/schedule/add", "POST")
+
+
+@app.post("/api/esp32/schedule/edit")
+def esp32_schedule_edit():
+    return _esp32_forward("/schedule/edit", "POST")
+
+
+@app.post("/api/esp32/schedule/update")
+def esp32_schedule_update():
+    return _esp32_forward("/schedule/update", "POST")
+
+
+@app.delete("/api/esp32/schedule/delete")
+def esp32_schedule_delete():
+    return _esp32_forward("/schedule/delete", "DELETE")
+
+
+@app.get("/api/esp32/temp-schedules")
+def esp32_temp_schedules():
+    return _esp32_forward("/temp-schedules", "GET")
+
+
+@app.post("/api/esp32/temp-schedule/add")
+def esp32_temp_schedule_add():
+    return _esp32_forward("/temp-schedule/add", "POST")
+
+
+@app.delete("/api/esp32/temp-schedule/delete")
+def esp32_temp_schedule_delete():
+    return _esp32_forward("/temp-schedule/delete", "DELETE")
+
+
+@app.get("/api/esp32/display/schedule")
+def esp32_display_get():
+    return _esp32_forward("/display/schedule", "GET")
+
+
+@app.post("/api/esp32/display/schedule/save")
+def esp32_display_save():
+    return _esp32_forward("/display/schedule/save", "POST")
+
+
+@app.get("/api/esp32/calibration/settings")
+def esp32_cal_get():
+    return _esp32_forward("/calibration/settings", "GET")
+
+
+@app.post("/api/esp32/calibration/save")
+def esp32_cal_save():
+    return _esp32_forward("/calibration/save", "POST")
+
+
+@app.get("/api/esp32/temperature/raw")
+def esp32_temp_raw():
+    return _esp32_forward("/temperature/raw", "GET")
+
+
+@app.get("/api/esp32/time")
+def esp32_time():
+    return _esp32_forward("/time", "GET")
+
+
+@app.post("/api/esp32/sync_time")
+def esp32_sync_time():
+    return _esp32_forward("/api/sync_time", "POST")
+
+
+@app.post("/api/esp32/sync_ntp")
+def esp32_sync_ntp():
+    return _esp32_forward("/api/sync_ntp", "POST")
+
+
+@app.route("/api/esp32/ntpConfig", methods=["GET", "POST"])
+def esp32_ntp_config():
+    return _esp32_forward("/api/ntpConfig")
+
+
+@app.post("/api/esp32/testNtp")
+def esp32_test_ntp():
+    return _esp32_forward("/api/testNtp", "POST")
+
+
+@app.route("/api/esp32/auto_reboot", methods=["GET", "POST"])
+def esp32_auto_reboot():
+    return _esp32_forward("/api/auto_reboot")
+
+
+@app.route("/api/esp32/emailConfig", methods=["GET", "POST"])
+def esp32_email_config():
+    return _esp32_forward("/api/emailConfig")
+
+
+@app.route("/api/esp32/dockerConfig", methods=["GET", "POST"])
+def esp32_docker_config():
+    return _esp32_forward("/api/dockerConfig")
+
+
+@app.route("/api/esp32/themeConfig", methods=["GET", "POST"])
+def esp32_theme_config():
+    return _esp32_forward("/api/themeConfig")
+
+
+@app.get("/api/esp32/wifi/scan")
+def esp32_wifi_scan():
+    return _esp32_forward("/api/wifi/scan", "GET", timeout=20)
+
+
+@app.route("/api/esp32/wifi/config", methods=["GET", "POST"])
+def esp32_wifi_config():
+    return _esp32_forward("/api/wifi/config")
+
+
+@app.get("/api/esp32/wifi/status")
+def esp32_wifi_status():
+    return _esp32_forward("/api/wifi/status", "GET")
+
+
+@app.get("/api/esp32/backup")
+def esp32_backup():
+    return _esp32_forward("/api/backup", "GET")
+
+
+@app.post("/api/esp32/restore/check")
+def esp32_restore_check():
+    return _esp32_forward("/api/restore/check", "POST")
+
+
+@app.post("/api/esp32/restore")
+def esp32_restore():
+    return _esp32_forward("/api/restore", "POST")
+
+
+@app.get("/api/esp32/ota_status")
+def esp32_ota_status():
+    return _esp32_forward("/api/ota_status", "GET")
+
+
+@app.post("/api/esp32/rollback")
+def esp32_rollback():
+    return _esp32_forward("/api/rollback", "POST")
+
+
+@app.post("/api/esp32/reboot")
+def esp32_reboot():
+    return _esp32_forward("/api/reboot", "POST")
+
+
+@app.post("/api/esp32/reset")
+def esp32_reset():
+    return _esp32_forward("/api/reset", "POST")
+
+
+@app.post("/api/esp32/update")
+def esp32_ota_update():
+    return _esp32_forward("/update", "POST", timeout=120)
+
+
+@app.get("/api/esp32/logs")
+def esp32_live_logs():
+    return _esp32_forward("/api/logs", "GET")
 
 @app.post("/api/force_refresh")
 def force_refresh():
@@ -458,10 +741,15 @@ def get_relays_latest():
 
 # ── logs ───────────────────────────────────────────────────────────────────
 
-@app.get("/logs")
+@app.route("/logs")
+def page_logs():
+    return app.send_static_file("logs.html")
+
+
+@app.get("/api/logs")
 def get_logs():
     """
-    Return stored log entries.
+    Return stored SQLite log entries.
     Query params:
       limit=N      (default 100, max 1000)
       since=ISO
@@ -518,6 +806,9 @@ def get_health():
         "oldest_log_entry":      oldest_log,
         "last_status_poll":      collector.last_status_poll,
         "last_logs_poll":        collector.last_logs_poll,
+        "uptime_seconds":        collector.uptime_state.get("rpi_uptime_seconds", 0),
+        "uptime_pending":        collector.uptime_state.get("uptime_pending", False),
+        "is_offline":            collector.uptime_state.get("is_offline", False),
     })
 
 
