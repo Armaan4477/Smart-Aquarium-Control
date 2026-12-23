@@ -1127,13 +1127,14 @@ void updateOLED(bool forceRedraw) {
   static uint16_t lastRenderedAckErr = 0xFFFF;
   static bool lastRenderedOledState = false;
   static bool lastRenderedBlink = false;
+  static bool lastRenderedOta = false;
 
   bool intEn = sensorCalibration.internalEnabled;
   bool extEn = sensorCalibration.externalEnabled;
   uint8_t sensorMode = displaySchedule.sensorDisplayMode;
   uint8_t brightness = displaySchedule.brightness;
 
-  bool stateChanged = forceRedraw || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (sensorMode != lastRenderedSensorMode) || (brightness != lastRenderedBrightness) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
+  bool stateChanged = forceRedraw || (s.otaInProgress != lastRenderedOta) || (s.oledPhysicalState != lastRenderedOledState) || (intEn != lastRenderedIntEn) || (extEn != lastRenderedExtEn) || (sensorMode != lastRenderedSensorMode) || (brightness != lastRenderedBrightness) || (fabs(s.waterTemp - lastRenderedWater) >= 0.05f) || (fabs(s.externalTemp - lastRenderedExt) >= 0.05f) || (s.activeErrors != lastRenderedActiveErr) || (s.acknowledgedErrors != lastRenderedAckErr) || (s.oledBlinkState != lastRenderedBlink);
 
   if (!stateChanged) return;
 
@@ -1155,6 +1156,21 @@ void updateOLED(bool forceRedraw) {
   }
 
   display.clearDisplay();
+
+  if (s.otaInProgress) {
+    display.setTextSize(2);
+    display.setTextColor(SH110X_WHITE);
+    display.setCursor(4, 14);
+    display.print("OTA UPDATE");
+    display.setTextSize(1);
+    display.setCursor(22, 42);
+    display.print("IN PROGRESS...");
+    display.display();
+    xSemaphoreGive(i2cMutex);
+    lastRenderedOta = true;
+    lastRenderedOledState = s.oledPhysicalState;
+    return;
+  }
 
   // Resolve effective layout: 1=Water single, 2=Ambient single, 3=50/50 split
   uint8_t effectiveLayout = 3;
@@ -1203,6 +1219,7 @@ void updateOLED(bool forceRedraw) {
   lastRenderedAckErr = s.acknowledgedErrors;
   lastRenderedOledState = s.oledPhysicalState;
   lastRenderedBlink = s.oledBlinkState;
+  lastRenderedOta = s.otaInProgress;
 }
 
 void applyOledSchedule() {
@@ -3957,6 +3974,7 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
     sysState.otaInProgress = true;
     xSemaphoreGive(stateMutex);
   }
+  requestOledUpdate();
 
   char buf[1024 + 96];
   size_t tailLen = 0;
@@ -4069,6 +4087,7 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
     sysState.otaInProgress = false;
     xSemaphoreGive(stateMutex);
   }
+  requestOledUpdate();
 
   httpdSend(req, 200, "text/plain", (Update.hasError() || !updateStarted) ? "FAIL" : "OK", HTTPD_RESP_USE_STRLEN, true);
   if (updateStarted && !Update.hasError()) {
