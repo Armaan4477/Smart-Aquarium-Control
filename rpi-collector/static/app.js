@@ -5,6 +5,8 @@ let _showDayLines = false;
 let _lastActiveErrors = 0;
 let _lastAckErrors = 0;
 let _errorPollTimer = null;
+let _intEnabled = true;
+let _extEnabled = true;
 
 function renderErrors(activeErrors, ackErrors) {
     _lastActiveErrors = activeErrors || 0;
@@ -16,12 +18,12 @@ function renderErrors(activeErrors, ackErrors) {
     const wEl = document.getElementById('val-water');
     const aEl = document.getElementById('val-ambient');
     if (wCard && wEl) {
-        const wErr = ((_lastActiveErrors & 4) !== 0) || ((_lastAckErrors & 4) !== 0);
+        const wErr = _intEnabled && (((_lastActiveErrors & 4) !== 0) || ((_lastAckErrors & 4) !== 0));
         wCard.classList.toggle('error-state', wErr);
         if (wErr) wEl.textContent = 'Error';
     }
     if (aCard && aEl) {
-        const aErr = ((_lastActiveErrors & 8) !== 0) || ((_lastAckErrors & 8) !== 0);
+        const aErr = _extEnabled && (((_lastActiveErrors & 8) !== 0) || ((_lastAckErrors & 8) !== 0));
         aCard.classList.toggle('error-state', aErr);
         if (aErr) aEl.textContent = 'Error';
     }
@@ -158,12 +160,21 @@ async function loadLiveStatus() {
         dot.className = 'dot online';
         txt.textContent = 'ESP32 Connected';
 
+        const gridEl = document.querySelector('.temperature-grid');
+        const wCard = document.querySelector('.temperature-item.internal');
+        const aCard = document.querySelector('.temperature-item.external');
         const wEl = document.getElementById('val-water');
         const aEl = document.getElementById('val-ambient');
-        wEl.textContent = d.internal_enabled ? (Number(d.internal_c).toFixed(1) + ' °C') : 'Disabled';
-        wEl.classList.toggle('disabled', !d.internal_enabled);
-        aEl.textContent = d.external_enabled ? (Number(d.external_c).toFixed(1) + ' °C') : 'Disabled';
-        aEl.classList.toggle('disabled', !d.external_enabled);
+        _intEnabled = d.internal_enabled !== undefined ? !!d.internal_enabled : true;
+        _extEnabled = d.external_enabled !== undefined ? !!d.external_enabled : true;
+        const hideDisabled = (_intEnabled !== _extEnabled);
+        if (gridEl) gridEl.classList.toggle('single-sensor', hideDisabled);
+        if (wCard) wCard.style.display = (hideDisabled && !_intEnabled) ? 'none' : '';
+        if (aCard) aCard.style.display = (hideDisabled && !_extEnabled) ? 'none' : '';
+        wEl.textContent = _intEnabled ? (Number(d.internal_c).toFixed(1) + ' °C') : 'Disabled';
+        wEl.classList.toggle('disabled', !_intEnabled);
+        aEl.textContent = _extEnabled ? (Number(d.external_c).toFixed(1) + ' °C') : 'Disabled';
+        aEl.classList.toggle('disabled', !_extEnabled);
         if (window.syncHeaderEspClock) window.syncHeaderEspClock(d.timestamp);
         document.getElementById('val-heap').textContent =
             d.free_heap ? Math.round(d.free_heap / 1024) + ' KB' : '--';

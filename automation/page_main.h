@@ -163,6 +163,32 @@ const char mainPage[] PROGMEM = R"html(
             align-items: stretch;
         }
 
+        .temperature-grid.single-sensor {
+            grid-template-columns: 1fr;
+        }
+
+        .temperature-grid.single-sensor .temperature-item {
+            padding: 20px 24px;
+        }
+
+        .temperature-grid.single-sensor .temperature-label {
+            font-size: 1.25rem;
+            margin-bottom: 10px;
+        }
+
+        .temperature-grid.single-sensor .sensor-row {
+            padding: 0 20px;
+        }
+
+        .temperature-grid.single-sensor .sensor-label {
+            font-size: 1.15rem;
+        }
+
+        .temperature-grid.single-sensor .sensor-row .temperature-value,
+        .temperature-grid.single-sensor .temperature-value {
+            font-size: 2.1rem;
+        }
+
         .temperature-item {
             text-align: center;
             padding: 15px;
@@ -358,6 +384,27 @@ const char mainPage[] PROGMEM = R"html(
 
             .temperature-value {
                 font-size: 1.5rem;
+            }
+
+            .temperature-grid.single-sensor .temperature-item {
+                padding: 16px;
+            }
+
+            .temperature-grid.single-sensor .temperature-label {
+                font-size: 1.1rem;
+            }
+
+            .temperature-grid.single-sensor .sensor-row {
+                padding: 0 10px;
+            }
+
+            .temperature-grid.single-sensor .sensor-label {
+                font-size: 1.05rem;
+            }
+
+            .temperature-grid.single-sensor .sensor-row .temperature-value,
+            .temperature-grid.single-sensor .temperature-value {
+                font-size: 1.7rem;
             }
             
             #time {
@@ -585,27 +632,35 @@ const char mainPage[] PROGMEM = R"html(
         let currentAckErrors = 0;
 
         function updateTemperatureDisplay() {
+            let gridEl = document.querySelector('.temperature-grid');
             let tempEl = document.getElementById('temperature');
             let extTempEl = document.getElementById('externalTemperature');
-            
+            let intContainer = tempEl ? tempEl.closest('.temperature-item') : null;
+            let extContainer = extTempEl ? extTempEl.closest('.temperature-item') : null;
+            let hideDisabled = (internalSensorEnabled !== externalSensorEnabled);
+
+            if (gridEl) {
+                gridEl.classList.toggle('single-sensor', hideDisabled);
+            }
+
             if (tempEl) {
-                let container = tempEl.closest('.temperature-item');
+                if (intContainer) intContainer.style.display = (hideDisabled && !internalSensorEnabled) ? 'none' : '';
                 if (!internalSensorEnabled) {
                     tempEl.textContent = 'Disabled';
                     tempEl.style.color = 'var(--text-light)';
-                    if (container) container.classList.remove('error-state');
+                    if (intContainer) intContainer.classList.remove('error-state');
                 } else if ((currentActiveErrors & 4) || (currentAckErrors & 4)) { // ERR_TEMP_INT
                     tempEl.textContent = '-- °C';
                     tempEl.style.color = '';
-                    if (container) container.classList.add('error-state');
+                    if (intContainer) intContainer.classList.add('error-state');
                 } else {
                     tempEl.textContent = lastReceivedTemp + ' °C';
                     tempEl.style.color = '';
-                    if (container) container.classList.remove('error-state');
+                    if (intContainer) intContainer.classList.remove('error-state');
                 }
             }
             if (extTempEl) {
-                let extContainer = extTempEl.closest('.temperature-item');
+                if (extContainer) extContainer.style.display = (hideDisabled && !externalSensorEnabled) ? 'none' : '';
                 if (!externalSensorEnabled) {
                     extTempEl.textContent = 'Disabled';
                     extTempEl.style.color = 'var(--text-light)';

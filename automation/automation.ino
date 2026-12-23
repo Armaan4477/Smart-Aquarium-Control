@@ -30,7 +30,7 @@
 #include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.1.1"
+#define FIRMWARE_VERSION "V21.1.2"
 #define FIRMWARE_DATE "23/12/2026"
 
 #include "page_main.h"
@@ -4170,8 +4170,7 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
   httpdSend(req, 200, "text/plain", (Update.hasError() || !updateStarted) ? "FAIL" : "OK", HTTPD_RESP_USE_STRLEN, true);
   if (updateStarted && !Update.hasError()) {
     char schedVal[12];
-    bool isSched = (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) ||
-                   (httpdGetQueryParam(req, "scheduled", schedVal, sizeof(schedVal)) && strcmp(schedVal, "1") == 0);
+    bool isSched = (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) || (httpdGetQueryParam(req, "scheduled", schedVal, sizeof(schedVal)) && strcmp(schedVal, "1") == 0);
     if (isSched) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         sysState.pendingScheduledUpdate = true;

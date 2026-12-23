@@ -243,6 +243,31 @@ header p {
     align-items: stretch;
 }
 
+.temperature-grid.single-sensor {
+    grid-template-columns: 1fr;
+}
+
+.temperature-grid.single-sensor .temperature-item {
+    padding: 20px 24px;
+}
+
+.temperature-grid.single-sensor .temperature-label {
+    font-size: 1.25rem;
+    margin-bottom: 10px;
+}
+
+.temperature-grid.single-sensor .sensor-row {
+    padding: 0 20px;
+}
+
+.temperature-grid.single-sensor .sensor-label {
+    font-size: 1.15rem;
+}
+
+.temperature-grid.single-sensor .temperature-value {
+    font-size: 2.1rem;
+}
+
 .temperature-item {
     text-align: center;
     padding: 15px;
@@ -388,6 +413,26 @@ header p {
 @media (max-width: 768px) {
     .temperature-grid {
         grid-template-columns: 1fr;
+    }
+
+    .temperature-grid.single-sensor .temperature-item {
+        padding: 16px;
+    }
+
+    .temperature-grid.single-sensor .temperature-label {
+        font-size: 1.1rem;
+    }
+
+    .temperature-grid.single-sensor .sensor-row {
+        padding: 0 10px;
+    }
+
+    .temperature-grid.single-sensor .sensor-label {
+        font-size: 1.05rem;
+    }
+
+    .temperature-grid.single-sensor .temperature-value {
+        font-size: 1.7rem;
     }
 
     [data-theme="dark"] {
@@ -1036,6 +1081,9 @@ th {
     display: inline-block;
     padding: 12px 24px;
     font-size: 1rem;
+    font-weight: 500;
+    line-height: normal;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
 #toast {
