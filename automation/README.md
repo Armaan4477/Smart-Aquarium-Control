@@ -7,11 +7,12 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 
 ## Key Features
 
-- **Responsive Web Dashboard**: Manage your aquarium from any device with WebSocket-powered near real-time updates for relay states and sensor data. Fully optimized for offline loading with no external dependencies, features dynamic main page pop-ups for critical system alerts and errors and includes a **Persistent Dark Mode** saved directly to EEPROM.
+- **Responsive Web Dashboard**: Manage your aquarium from any device with WebSocket-powered near real-time updates for relay states and sensor data. Fully optimized for offline loading with no external dependencies, features dynamic main-page pop-ups for critical system alerts and errors, auto-hides the disabled sensor card when only one DS18B20 sensor is active, marks unsaved setting edits with yellow pending indicators, and includes a **Persistent Dark Mode** (with AMOLED pure-black styling on mobile) saved directly to EEPROM.
 - **Feeding Mode**: A dedicated 5-minute one-click pause for the wave maker and air pump to allow for calm water during feeding, complete with a live countdown timer on the dashboard.
 - **Advanced Scheduling System**:
-  - **Regular Schedules**: Recurring day-of-week ON/OFF schedules with automatic conflict detection, safely stored in EEPROM.
-  - **Temporary Schedules**: One-time, auto-expiring schedules (up to 2 per relay) for ad-hoc equipment control.
+  - **Regular Schedules (`/mainSchedules`)**: Recurring day-of-week ON/OFF schedules for **Light** (`Relay 2`) and **Air Pump** (`Relay 3`) with automatic conflict detection, safely stored in EEPROM (any leftover legacy WaveMaker entries remain deletable without executing).
+  - **Wavemaker Control (`/wavemaker`)**: Periodic interval cycling for **WaveMaker** (`Relay 1`) with an enable/disable toggle, daily Start/End window (supporting overnight wrap), Activation Duration, and Interval Duration. Exact ON/OFF cycle windows (up to `240` cycles) are precomputed on Save and stored in EEPROM so power loss never disrupts cycle timing.
+  - **Temporary Schedules (`/tempschedules`)**: One-time, auto-expiring schedules (up to 2 per relay across WaveMaker, Light, and Air Pump) for ad-hoc equipment control.
 - **Precision Temperature Monitoring**:
   - Dual DS18B20 temperature sensors (Water temperature and Ambient temperature).
   - Per-sensor enable/disable toggles and software-based calibration offsets saved to EEPROM.
@@ -20,7 +21,7 @@ This directory contains the firmware for the ESP32-based hardware controller. It
   - **Relay 2**: Main Light (supports startup color-cycle sequences)
   - **Relay 3**: Air Pump
   - **Relay 4**: Secondary Light Control (synchronized with Relay 2)
-- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features customizable display schedules, power override modes (`Follow Schedule`, `Force ON`, `Force OFF`), sensor layout overrides (`Dynamic`, `Force Water`, `Force Ambient`, `Force Both` — with Dynamic auto-expanding to full screen when only one sensor is enabled), adjustable contrast/brightness (`10%–100%` in 10% steps), dynamic error state visualization (blinking `E`/`ERR` for active errors, `--` for acknowledged errors), and smart dirty-frame rendering over a mutex-guarded I2C bus.
+- **Local OLED Display**: 128x64 I2C OLED screen for at-a-glance status monitoring. Features customizable display schedules, power override modes (`Follow Schedule`, `Force ON`, `Force OFF`), sensor layout overrides (`Dynamic`, `Force Water`, `Force Ambient`, `Force Both` — with Dynamic auto-expanding to full screen when only one sensor is enabled), adjustable contrast/brightness (`10%–100%` in 10% steps), dedicated `"OTA UPDATE / IN PROGRESS..."` screen, dynamic error state visualization (blinking `E`/`ERR` for active errors, `--` for acknowledged errors), and pixel-diffed I2C updates (comparing formatted 1-decimal output and active layout so idle reads, OFF states, contrast-only changes, and active OTA updates avoid redundant I2C frames).
 - **Physical Manual Overrides with Absolute Priority**: Hardware switches to immediately bypass automation regardless of software schedules or active Feeding Mode:
   - **Switch 1**: Overrides Wave Maker (Relay 1) & Air Pump (Relay 3)
   - **Switch 2**: Overrides Main Light (Relay 2 & 4)
@@ -28,8 +29,8 @@ This directory contains the firmware for the ESP32-based hardware controller. It
 - **Automated Alerts**: Automated email notifications for system startups, periodic status checks and sensor errors (Email functionality is disabled by default to prevent startup errors until safely configured via the UI), paired with NeoPixel status LED and WebUI pop-ups.
 - **Modular Web Interface**: Web pages are compartmentalized into separate header files (`page_*.h`) for clean code organization and maintainability.
 - **Robust Timekeeping**: Hardware-backed time tracking using a DS1307 external RTC (Real-Time Clock) ensures time persists across power losses, paired with automatic daily NTP synchronization and drift correction.
-- **Zero-Heap HTTP Server, Telemetry & Concurrency**: Runs on ESP-IDF's `esp_http_server` (ports 80 and 82) with streaming `httpd_req_recv()` for `/api/restore` and `/update`, a custom zero-heap `StaticJsonAllocator` with `#define ARDUINOJSON_POOL_CAPACITY 16` for ArduinoJson 7, static FreeRTOS tasks (`xTaskCreateStaticPinnedToCore`) and mutexes (`xSemaphoreCreateMutexStatic`), and fixed stack/static `snprintf` buffers—eliminating `String` and `JsonDocument` heap fragmentation. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes.
-- **Dynamic Port 80 Lifecycle**: Port 82 (`apiHttpServer`, `max_uri_handlers = 64`) hosts the full JSON/control/OTA API for the Docker collector. On boot (when Wi-Fi is connected and Docker integration is enabled), the ESP32 waits up to 90s (3× 30s pings) for Docker before starting Port 80, and stops Port 80 + WebSockets whenever Docker is connected to free heap/stack memory—automatically restarting Port 80 if 3 pings are missed or when triggered via `POST /api/webui/override`.
+- **Zero-Heap HTTP Server, Telemetry & Concurrency**: Runs on ESP-IDF's `esp_http_server` (ports 80 and 82) with streaming `httpd_req_recv()` for `/api/restore` and `/update`, a custom zero-heap `StaticJsonAllocator` with `#define ARDUINOJSON_POOL_CAPACITY 16` for ArduinoJson 7, static FreeRTOS tasks (`xTaskCreateStaticPinnedToCore`) and mutexes (`xSemaphoreCreateMutexStatic`), and fixed stack/static `snprintf` buffers—eliminating `String` and `JsonDocument` heap fragmentation. Non-blocking state machines for light color strobing and DS18B20 OneWire temperature polling eliminate Watchdog Timer (WDT) triggers and CPU freezes, and hardware brownout reset is re-enabled after setup for clean EMI/power-glitch recovery.
+- **Dynamic Port 80 Lifecycle**: Port 82 (`apiHttpServer`, `max_uri_handlers = 68`) hosts the full JSON/control/OTA API for the Docker collector. On boot (when Wi-Fi is connected, AP mode is off, and Docker integration is enabled), the ESP32 waits up to 90s (3× 30s pings) for Docker before starting Port 80, and stops Port 80 + WebSockets whenever Docker is connected to free heap/stack memory—automatically starting Port 80 if AP mode is active, 3 pings are missed, or when triggered via `POST /api/webui/override`.
 
 ---
 
@@ -100,19 +101,20 @@ The intuitive web dashboard provides complete control over your aquarium (includ
 - **Initial Setup (`/setup`)**: Landing page shown when no home Wi-Fi credentials are stored, offering a 5-step Guided Setup wizard, direct links to Wi-Fi Config and Backup & Restore, or a Dashboard bypass (`/?dashboard=1`).
 - **Dashboard**: View live sensor readings and manually toggle equipment. Relay buttons automatically turn **yellow** to clearly indicate when a physical or manual override is active. Also features a **Feeding Mode** button to temporarily pause water circulation for 5 minutes.
 - **Device Settings**: A central hub to manage system configuration, hardware setup, security, and maintenance, including syncing time, scheduled auto-reboots, and factory resets.
-- **Schedules**: Create and manage recurring weekly schedules.
-- **Temp Schedules**: Set up one-time, expiring temporary schedules.
-- **Sensor Control**: Monitor raw temperature data, enable/disable individual sensors, and calibrate water/ambient sensors.
+- **Schedules (`/mainSchedules`)**: Create and manage recurring weekly schedules for **Light** and **Air Pump** (includes a link to Wavemaker Control and preserves deletion for leftover legacy entries).
+- **Wavemaker Control (`/wavemaker`)**: Configure periodic ON/OFF interval cycling for the **WaveMaker** relay inside a daily Start/End window with yellow unsaved-change indicators and stored cycle preview.
+- **Temp Schedules (`/tempschedules`)**: Set up one-time, expiring temporary schedules across all relays.
+- **Sensor Control (`/tempcontrol`)**: Monitor raw temperature data, enable/disable individual sensors, and calibrate water/ambient sensors.
 - **WiFi Config**: Manage Wi-Fi credentials and connection settings directly from the web interface. Features network scanning and dynamic AP fallback management.
 - **Auth Config**: Update Web UI login credentials (default is `Admin` / `Admin`, saved persistently to EEPROM).
 - **Email Config**: Manage SMTP email credentials directly from the web interface (saved persistently to EEPROM).
 - **NTP Config**: Configure custom time synchronization (NTP) servers and test connectivity directly from the web interface.
 - **Docker Config**: Enable/disable the ESP32's port 82 collector API (with a warning when disabling from the Docker WebUI, as Port 80 will automatically start for direct ESP32 recovery).
 - **Auto Reboot Config**: Configure scheduled automatic system reboots to maintain long-term stability.
-- **Display Control**: Configure OLED screen operating hours, Display Power Override (`Follow Schedule` / `Force ON` / `Force OFF`), Sensor Display Override (`Dynamic` / `Force Water` / `Force Ambient` / `Force Both`), and Display Brightness (`10%–100%` slider).
-- **System Logs**: Review historical events, errors and system warnings.
-- **Backup & Restore**: Easily backup and restore the full EEPROM configuration (schedules, settings) to a JSON file. The system will automatically reboot after a successful restore to apply configurations seamlessly.
-- **OTA Updates**: Securely perform Over-The-Air (OTA) firmware updates directly from the dashboard without needing physical access to the ESP32. Features an intelligent update-in-progress state, **Scheduled Firmware Updates**, and an **Automatic Rollback Safety Mechanism** that detects boot loop crashes and safely reverts to the previous stable firmware.
+- **Display Control (`/displayctrl`)**: Configure OLED screen operating hours, Display Power Override (`Follow Schedule` / `Force ON` / `Force OFF`), Sensor Display Override (`Dynamic` / `Force Water` / `Force Ambient` / `Force Both`), and Display Brightness (`10%–100%` slider).
+- **System Logs (`/logs`)**: Review historical events, errors and system warnings.
+- **Backup & Restore (`/backuprestore`)**: Download `aquarium_backup.json` containing all 12 persistent EEPROM config blocks, or upload either `aquarium_backup.json` or Docker's `aquarium_complete_backup.json` (Docker-specific sections are safely skipped with version/field checks before auto-reboot).
+- **OTA Updates (`/ota`)**: Securely perform Over-The-Air (OTA) firmware updates directly from the dashboard without needing physical access to the ESP32. Features a dedicated `"OTA UPDATE / IN PROGRESS..."` OLED screen, **Scheduled Firmware Updates** with cancellation (`POST /api/ota_cancel`), and an **Automatic Rollback Safety Mechanism** that detects boot loop crashes and safely reverts to the previous stable firmware.
 
 ### Physical Manual Overrides
 Physical switches allow you to instantly override automated schedules without accessing the web interface:

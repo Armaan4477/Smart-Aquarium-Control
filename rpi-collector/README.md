@@ -39,7 +39,7 @@ Before building or running the container, ensure the variables in [`config.py`](
 | `POLL_STATUS_INTERVAL` | `60` | Seconds between temperature + relay status polls |
 | `POLL_LOGS_INTERVAL` | `60` | Seconds between retrieving system logs |
 | `POLL_ERROR_INTERVAL` | `30` | Seconds between error checks & email alerts |
-| `PING_INTERVAL` | `10` | Seconds between health check pings |
+| `PING_INTERVAL` | `30` | Seconds between health check pings (ESP32 3× = 90s Port 80 fallback) |
 | `RETENTION_DAYS` | `30` | Records older than this are automatically purged |
 | `API_HOST` | `0.0.0.0` | Bind address for the collector API server |
 | `API_PORT` | `5050` | LAN port for the historical query API |
@@ -187,13 +187,19 @@ The collector exposes a local API for data visualization and querying. All endpo
 | `POST`| `/api/email_test` | Dispatches an immediate test email to verify SMTP configuration |
 | `GET` | `/api/maintenance` | Return maintenance mode status (active state and until time) |
 | `POST`| `/api/maintenance` | Update maintenance mode (start or stop) |
-| `POST`| `/api/esp32/webui` | Temporarily enable/disable the ESP32's Port 80 WebUI (`5m`, `10m`, `30m`, `1H`, `Never`) |
+| `POST` | `/api/esp32/webui` | Temporarily enable/disable the ESP32's Port 80 WebUI (`5m`, `10m`, `30m`, `1H`, `Never`) |
+| `GET` / `POST` | `/api/esp32/wavemaker`, `/api/esp32/wavemaker/save` | Read or save precomputed ESP32 Wavemaker periodic interval settings |
+| `GET` | `/api/esp32/backup` | Download `aquarium_complete_backup.json` (all ESP32 configs + Docker auth, allowlist & email settings) |
+| `POST` | `/api/esp32/restore/check`, `/api/esp32/restore` | Validate or restore a complete or ESP32-only backup (ESP32-only uploads reset Docker sections to blank/defaults) |
+| `POST` | `/api/esp32/ota_cancel` | Cancel a midnight-scheduled OTA firmware update on the ESP32 |
+| `GET` | `/api/errors/status` | Cached ESP32 active and acknowledged error bitmasks for dashboard banners |
 | `ANY` | `/api/esp32/*` | Dedicated on-demand JSON/OTA/control forwarding to ESP32 port 82 |
 ---
 
 ## ESP32 Integration & Multi-Page WebUI
 
 The data collector communicates exclusively with the ESP32's dedicated **port 82** HTTP API (`apiHttpServer`)—never relying on HTML proxying or external cloud CDNs:
-- **Background Collector (`collector.py`):** Polls `/api/ping` every **30 seconds** (matching the ESP32's 3× missed-ping / 90s Port 80 fallback window), `/api/status` and `/api/logs` every 60 seconds, and `/api/status` for error/email checks every 30 seconds. Uptime is calculated locally in Docker.
-- **Multi-Page Offline WebUI (`static/`):** Mirrors the ESP32 WebUI's Material-style layout, dark/light theme, and page hierarchy (`/`, `/tempschedules`, `/mainSchedules`, `/devicesettings`, `/logs`, plus all 10 Device Settings sub-pages), fetching ESP32 data strictly **on demand** without continuous browser polling.
+- **Background Collector (`collector.py`):** Polls `/api/ping` every **30 seconds** (matching the ESP32's 3× missed-ping / 90s Port 80 fallback window), `/api/status` and `/api/logs` every 60 seconds, and `/api/status` for error/email checks every 30 seconds. Uptime is calculated locally in Docker and ticked in real time on the dashboard.
+- **Multi-Page Offline WebUI (`static/`):** Mirrors the ESP32 WebUI's Material-style layout, dark/light theme (with AMOLED pure-black mobile dark mode), yellow unsaved-change indicators (`initDirtyTracker`), auto-hiding single-sensor card layout, live header RTC clock, streaming OTA upload progress + midnight cancel, and complete page hierarchy (`/`, `/tempschedules`, `/mainSchedules`, `/devicesettings`, `/logs`, plus all 11 Device Settings sub-pages including `/wavemaker`), fetching ESP32 data strictly **on demand** without continuous browser polling.
+- **Complete System Backup & Restore (`/backuprestore`):** Exporting from Docker produces `aquarium_complete_backup.json` (all ESP32 EEPROM configs plus `dockerAuthConfig`, `dockerAllowedIPs`, and `dockerEmailConfig` from SQLite). Uploading an ESP32-only `aquarium_backup.json` restores all ESP32 sections and resets Docker auth, IP allowlist, and SMTP settings to blank/defaults.
 - **Docker-Local Auth & IP Allowlist:** Managed via `/authconfig` and stored in SQLite (`collector_state` + `ip_allowlist`), independent of the ESP32's port 80 auth settings.
