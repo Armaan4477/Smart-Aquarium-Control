@@ -30,7 +30,7 @@
 #include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.2.0"
+#define FIRMWARE_VERSION "V21.2.1"
 #define FIRMWARE_DATE "27/12/2026"
 
 #include "page_main.h"
@@ -182,8 +182,8 @@ private:
   size_t lastOffset_;
 };
 
-// Shared 8KB static JSON pool for large sequential operations (boot log load, backup/restore)
-static StaticJsonAllocator<8192> sharedLargeJsonAlloc;
+// Shared 16KB static JSON pool for large sequential operations (boot log load, backup/restore)
+static StaticJsonAllocator<16384> sharedLargeJsonAlloc;
 
 // --- Forward Declarations ---
 void updateOLED(bool forceRedraw = false);
@@ -239,7 +239,7 @@ void startMainWebServer();
 void stopMainWebServer();
 
 // Shared static buffer for reading large HTTP bodies (e.g. /api/restore) without heap Strings
-static char httpBodyBuf[8192];
+static char httpBodyBuf[16384];
 
 // --- Data Structures ---
 struct Schedule {
@@ -2757,6 +2757,12 @@ esp_err_t handleRestoreCheck(httpd_req_t* req) {
   };
   int expectedCount = sizeof(expected) / sizeof(expected[0]);
 
+  const char* dockerOnlyKeys[] = {
+    "backupType", "dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig"
+  };
+  int dockerOnlyCount = sizeof(dockerOnlyKeys) / sizeof(dockerOnlyKeys[0]);
+  bool hasDockerFields = false;
+
   JsonArray ignoredFields = responseDoc["ignoredFields"].to<JsonArray>();
   JsonObject obj = doc.as<JsonObject>();
   for (JsonPair kv : obj) {
@@ -2767,8 +2773,18 @@ esp_err_t handleRestoreCheck(httpd_req_t* req) {
         break;
       }
     }
+    if (!found) {
+      for (int i = 0; i < dockerOnlyCount; i++) {
+        if (strcmp(kv.key().c_str(), dockerOnlyKeys[i]) == 0) {
+          hasDockerFields = true;
+          found = true;
+          break;
+        }
+      }
+    }
     if (!found) ignoredFields.add(kv.key().c_str());
   }
+  responseDoc["dockerFieldsIgnored"] = hasDockerFields;
 
   JsonArray missingFields = responseDoc["missingFields"].to<JsonArray>();
   for (int i = 1; i < expectedCount; i++) {

@@ -419,14 +419,16 @@ def esp32_wifi_status():
     return _esp32_forward("/api/wifi/status", "GET")
 
 
-_DOCKER_BACKUP_KEYS = ("dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
+_DOCKER_BACKUP_KEYS = ("backupType", "dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
+_DOCKER_SECTION_KEYS = ("dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
 
 
 def _export_docker_backup_fields() -> dict:
-    """Collect Docker-side persistent settings stored in SQLite for full backups."""
+    """Collect Docker-side persistent settings stored in SQLite for complete backups."""
     prefs = mailer.get_email_preferences()
     smtp = mailer.get_smtp_config()
     return {
+        "backupType": "complete",
         "dockerAuthConfig": {
             "enabled": db.get_state("docker_auth_enabled", "false") == "true",
             "username": db.get_state("docker_auth_username", "Admin"),
@@ -450,21 +452,31 @@ def _export_docker_backup_fields() -> dict:
 
 
 def _restore_docker_backup_fields(payload: dict) -> None:
-    """Apply Docker-side SQLite sections present in a backup JSON."""
+    """Apply Docker-side SQLite sections, resetting omitted sections to blank/defaults."""
+    # 1. Docker Auth Config (default: disabled, Admin/Admin)
     if "dockerAuthConfig" in payload and isinstance(payload["dockerAuthConfig"], dict):
         cfg = payload["dockerAuthConfig"]
         db.set_state("docker_auth_enabled", "true" if cfg.get("enabled") else "false")
         uname = str(cfg.get("username", "")).strip()
-        if uname and len(uname) < 32:
-            db.set_state("docker_auth_username", uname)
+        db.set_state("docker_auth_username", uname if (uname and len(uname) < 32) else "Admin")
         if cfg.get("passwordHash"):
             db.set_state("docker_auth_password_hash", str(cfg["passwordHash"]))
         elif cfg.get("password"):
             db.set_state("docker_auth_password_hash", _hash_password(str(cfg["password"])))
+        else:
+            db.set_state("docker_auth_password_hash", _hash_password("Admin"))
+    else:
+        db.set_state("docker_auth_enabled", "false")
+        db.set_state("docker_auth_username", "Admin")
+        db.set_state("docker_auth_password_hash", _hash_password("Admin"))
 
+    # 2. Docker IP Allowlist (default: empty)
     if "dockerAllowedIPs" in payload and isinstance(payload["dockerAllowedIPs"], list):
         db.set_ip_allowlist(payload["dockerAllowedIPs"])
+    else:
+        db.set_ip_allowlist([])
 
+    # 3. Docker Collector Email & SMTP Settings (default: off, blank credentials)
     if "dockerEmailConfig" in payload and isinstance(payload["dockerEmailConfig"], dict):
         ecfg = payload["dockerEmailConfig"]
         if any(k in ecfg for k in ("include_status_check", "include_errors", "include_offline")):
@@ -473,19 +485,30 @@ def _restore_docker_backup_fields(payload: dict) -> None:
                 errors=ecfg.get("include_errors"),
                 offline=ecfg.get("include_offline"),
             )
-        elif "email_mode" in ecfg:
-            mailer.set_email_mode(ecfg["email_mode"])
-        if "email_interval_minutes" in ecfg:
-            mailer.set_status_check_interval(ecfg["email_interval_minutes"])
-        mailer.set_smtp_config(
-            smtp_host=ecfg.get("smtp_host"),
-            smtp_port=ecfg.get("smtp_port"),
-            smtp_sender=ecfg.get("smtp_sender"),
-            smtp_recipient=ecfg.get("smtp_recipient"),
-            smtp_subject=ecfg.get("smtp_subject"),
+        else:
+            mailer.set_email_mode(ecfg.get("email_mode", getattr(config, "DEFAULT_EMAIL_MODE", "off")))
+        mailer.set_status_check_interval(
+            ecfg.get("email_interval_minutes", getattr(config, "DEFAULT_EMAIL_INTERVAL_MINUTES", 90))
         )
-        if "smtp_password" in ecfg:
-            db.set_state("smtp_password", str(ecfg.get("smtp_password") or "").strip())
+        mailer.set_smtp_config(
+            smtp_host=ecfg.get("smtp_host", getattr(config, "DEFAULT_SMTP_HOST", "smtp.gmail.com")),
+            smtp_port=ecfg.get("smtp_port", getattr(config, "DEFAULT_SMTP_PORT", 465)),
+            smtp_sender=ecfg.get("smtp_sender", ""),
+            smtp_recipient=ecfg.get("smtp_recipient", ""),
+            smtp_subject=ecfg.get("smtp_subject", getattr(config, "DEFAULT_SMTP_SUBJECT", "Aquarium Control Logs")),
+        )
+        db.set_state("smtp_password", str(ecfg.get("smtp_password") or "").strip())
+    else:
+        mailer.set_email_mode(getattr(config, "DEFAULT_EMAIL_MODE", "off"))
+        mailer.set_status_check_interval(getattr(config, "DEFAULT_EMAIL_INTERVAL_MINUTES", 90))
+        mailer.set_smtp_config(
+            smtp_host=getattr(config, "DEFAULT_SMTP_HOST", "smtp.gmail.com"),
+            smtp_port=getattr(config, "DEFAULT_SMTP_PORT", 465),
+            smtp_sender="",
+            smtp_recipient="",
+            smtp_subject=getattr(config, "DEFAULT_SMTP_SUBJECT", "Aquarium Control Logs"),
+        )
+        db.set_state("smtp_password", "")
 
 
 @app.get("/api/esp32/backup")
@@ -517,11 +540,9 @@ def esp32_restore_check():
         if resp.status_code != 200:
             return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
         result = resp.json()
-        missing = list(result.get("missingFields") or [])
-        for dk in _DOCKER_BACKUP_KEYS:
-            if dk not in payload and dk not in missing:
-                missing.append(dk)
-        result["missingFields"] = missing
+        docker_reset_fields = [dk for dk in _DOCKER_SECTION_KEYS if dk not in payload]
+        result["isCompleteBackup"] = any(dk in payload for dk in _DOCKER_SECTION_KEYS)
+        result["dockerResetFields"] = docker_reset_fields
         return jsonify(result)
     except (requests.exceptions.RequestException, ValueError) as e:
         log.error("ESP32 restore check failed: %s", e)

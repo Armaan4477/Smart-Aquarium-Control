@@ -25,11 +25,11 @@
             <a href="/devicesettings" class="button">Back to Device Settings</a>
         </div>
         <div class="card">
-            <h3>Download Backup</h3>
+            <h3>Download Complete Backup</h3>
             <div class="info-note">
-                Includes all ESP32 schedules (main &amp; wavemaker), display settings, sensor control, Wi-Fi/NTP/auto-reboot/email/access settings, and Docker WebUI auth, IP allowlist &amp; collector SMTP configuration.
+                Downloads <strong>aquarium_complete_backup.json</strong> containing all ESP32 settings (main &amp; wavemaker schedules, display, sensor control, Wi-Fi/NTP/auto-reboot/email/access) plus Docker settings (WebUI auth, IP allowlist &amp; collector SMTP configuration).
             </div>
-            <button class="button" style="width:100%;" onclick="downloadBackup()">Download Backup JSON</button>
+            <button class="button" style="width:100%;" onclick="downloadBackup()">Download Complete Backup (.json)</button>
         </div>
 
         <div class="card">
@@ -42,7 +42,7 @@
                 <button class="button" style="flex:1; background-color:#607D8B;" onclick="checkBackup()">Validate Backup</button>
                 <button class="button override" style="flex:1;" onclick="restoreBackup()">Restore Backup</button>
             </div>
-            <span class="warning-text">Restoring a backup will overwrite existing ESP32 &amp; Docker settings and automatically reboot the ESP32.</span>
+            <span class="warning-text">Complete backups restore both ESP32 &amp; Docker settings. ESP32-only backups restore ESP32 settings and reset Docker auth, allowlist &amp; SMTP settings to blank/defaults.</span>
             <div id="restoreDetails" class="info-note hidden" style="margin-top:14px; text-align:left;"></div>
         </div>
     </div>
@@ -54,9 +54,9 @@
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);
-                a.download = 'aquarium_backup.json';
+                a.download = 'aquarium_complete_backup.json';
                 a.click();
-                showToast('Backup downloaded', 'success');
+                showToast('Complete backup downloaded', 'success');
             } catch (err) {
                 showToast('Backup failed: ' + err.message, 'error');
             }
@@ -71,7 +71,15 @@
         function renderCheckDetails(res) {
             const el = document.getElementById('restoreDetails');
             el.innerHTML = '';
+
+            const kindRow = document.createElement('div');
+            const bk = document.createElement('strong');
+            bk.textContent = 'Backup Type: ';
+            kindRow.append(bk, document.createTextNode(res.isCompleteBackup ? 'Complete System Backup (ESP32 + Docker)' : 'ESP32-Only Backup'));
+            el.appendChild(kindRow);
+
             const header = document.createElement('div');
+            header.style.marginTop = '4px';
             const b1 = document.createElement('strong');
             b1.textContent = 'Backup Version: ';
             const s1 = document.createTextNode((res.backupVersion || 'Unknown') + '  |  ');
@@ -92,8 +100,16 @@
             if (Array.isArray(res.missingFields) && res.missingFields.length > 0) {
                 const m = document.createElement('div');
                 m.style.marginTop = '8px';
-                m.textContent = 'Missing sections (will keep current values): ' + res.missingFields.join(', ');
+                m.textContent = 'Missing ESP32 sections (will keep current values): ' + res.missingFields.join(', ');
                 el.appendChild(m);
+            }
+            if (Array.isArray(res.dockerResetFields) && res.dockerResetFields.length > 0) {
+                const dr = document.createElement('div');
+                dr.style.marginTop = '8px';
+                dr.style.color = 'var(--warning-color)';
+                dr.style.fontWeight = '600';
+                dr.textContent = 'Docker sections not in backup (will be reset to blank/default): ' + res.dockerResetFields.join(', ');
+                el.appendChild(dr);
             }
             if (Array.isArray(res.ignoredFields) && res.ignoredFields.length > 0) {
                 const ig = document.createElement('div');
@@ -129,18 +145,24 @@
                 });
                 renderCheckDetails(check);
 
-                let confirmMsg = 'Restore this backup to the ESP32 and Docker Collector? The ESP32 will reboot.';
-                if (check.versionMismatch || (check.missingFields && check.missingFields.length) || (check.ignoredFields && check.ignoredFields.length)) {
-                    confirmMsg = `Backup Version: ${check.backupVersion || 'Unknown'} (Current: ${check.currentVersion || '--'}).`;
-                    if (check.missingFields && check.missingFields.length) {
-                        confirmMsg += `\nMissing (keeps current): ${check.missingFields.join(', ')}.`;
-                    }
-                    if (check.ignoredFields && check.ignoredFields.length) {
-                        confirmMsg += `\nIgnored: ${check.ignoredFields.join(', ')}.`;
-                    }
-                    confirmMsg += '\n\nProceed with restore and reboot ESP32?';
+                const parts = [];
+                parts.push(check.isCompleteBackup
+                    ? 'Restore this complete backup (ESP32 + Docker settings)?'
+                    : 'This is an ESP32-only backup. Restore ESP32 settings AND reset Docker settings to blank/defaults?');
+                if (check.versionMismatch) {
+                    parts.push(`Version mismatch: Backup ${check.backupVersion || 'Unknown'} vs Firmware ${check.currentVersion || '--'}.`);
                 }
-                if (!confirm(confirmMsg)) return;
+                if (check.missingFields && check.missingFields.length) {
+                    parts.push(`Missing ESP32 sections (keeps current): ${check.missingFields.join(', ')}.`);
+                }
+                if (check.dockerResetFields && check.dockerResetFields.length) {
+                    parts.push(`Docker reset to blank/default: ${check.dockerResetFields.join(', ')}.`);
+                }
+                if (check.ignoredFields && check.ignoredFields.length) {
+                    parts.push(`Ignored: ${check.ignoredFields.join(', ')}.`);
+                }
+                parts.push('The ESP32 will reboot after restore.');
+                if (!confirm(parts.join('\n\n'))) return;
 
                 await apiJson('/api/esp32/restore', {
                     method: 'POST',

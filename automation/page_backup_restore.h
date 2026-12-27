@@ -412,26 +412,53 @@ const char page_backup_restore[] PROGMEM = R"html(
             document.getElementById('fileInput').value = '';
         }
         
+        function stripDockerBackupFields(rawContent) {
+            const parsed = JSON.parse(rawContent);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('Backup JSON must be an object');
+            }
+            const dockerKeys = ['backupType', 'dockerAuthConfig', 'dockerAllowedIPs', 'dockerEmailConfig'];
+            let hadDockerFields = false;
+            dockerKeys.forEach(k => {
+                if (Object.prototype.hasOwnProperty.call(parsed, k)) {
+                    hadDockerFields = true;
+                    delete parsed[k];
+                }
+            });
+            return { cleanContent: JSON.stringify(parsed), hadDockerFields };
+        }
+
         document.getElementById('fileInput').addEventListener('change', function(e) {
             const file = e.target.files[0];
             if (!file) return;
             
             const reader = new FileReader();
             reader.onload = function(e) {
-                const content = e.target.result;
+                let prepared;
+                try {
+                    prepared = stripDockerBackupFields(e.target.result);
+                } catch (parseErr) {
+                    showToast('Failed to parse backup file: ' + parseErr.message, 'error');
+                    document.getElementById('fileInput').value = '';
+                    return;
+                }
+                const { cleanContent, hadDockerFields } = prepared;
                 fetch('/api/restore/check', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: content
+                    body: cleanContent
                 })
                 .then(res => res.ok ? res.json() : res.json().then(data => { throw new Error(data.error || 'Unknown error'); }))
                 .then(data => {
                     if (data.versionMismatch) {
-                        pendingRestoreContent = content;
+                        pendingRestoreContent = cleanContent;
                         const msg = `You are trying to restore a backup from version <strong>${data.backupVersion}</strong> onto firmware version <strong>${data.currentVersion}</strong>.`;
                         document.getElementById('modalMessage').innerHTML = msg;
                         
                         let detailsHtml = '';
+                        if (hadDockerFields || data.dockerFieldsIgnored) {
+                            detailsHtml += '<p style="margin-bottom: 10px;"><strong>Note:</strong> Docker-only sections in this complete backup will be skipped by the ESP32.</p>';
+                        }
                         if (data.ignoredFields && data.ignoredFields.length > 0) {
                             detailsHtml += '<strong>The following fields from the backup are unknown and will be ignored:</strong><ul style="margin-bottom: 10px; padding-left: 20px;">';
                             data.ignoredFields.forEach(f => detailsHtml += `<li>${f}</li>`);
@@ -445,7 +472,10 @@ const char page_backup_restore[] PROGMEM = R"html(
                         document.getElementById('modalDetails').innerHTML = detailsHtml;
                         document.getElementById('versionModal').classList.add('show');
                     } else {
-                        executeRestore(content);
+                        if (hadDockerFields || data.dockerFieldsIgnored) {
+                            showToast('Complete backup detected: restoring ESP32 settings only...', 'success');
+                        }
+                        executeRestore(cleanContent);
                     }
                 })
                 .catch(err => {
