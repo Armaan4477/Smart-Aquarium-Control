@@ -8,15 +8,16 @@ This directory contains a self-contained Docker service intended to run on a Ras
 
 ## Setup & Quick Start
 
-1. **Transfer Files**: Copy this `rpi-collector/` directory to your Raspberry Pi.
-2. **Configure Environment**: Edit `config.py` (see [Configuration](#configuration) section below) to point to your ESP32's IP address.
-3. **Deploy Docker Container**:
-   Navigate into the directory and build the container:
+### Option A: Pre-built Image from GHCR (Recommended)
+
+Pre-built multi-arch images (`linux/arm64` and `linux/amd64`) are published automatically to GitHub Container Registry via [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml).
+
+1. **Copy `docker-compose.yml`**: Place [`docker-compose.yml`](docker-compose.yml) in a folder on your Raspberry Pi (e.g. `~/aquarium-collector/`).
+2. **Configure Environment**: Set any overrides you need (such as `ESP32_IP`) under `environment:` in `docker-compose.yml`.
+3. **Start or Update the Container**:
    ```bash
-   cd rpi-collector/
-   
-   # Build and start (first run downloads the base image, ~takes 2–3 min on a Pi)
-   docker compose up -d --build
+   # Pull the latest image and start/recreate the container
+   docker compose pull && docker compose up -d
    ```
 4. **Monitor Service**:
    ```bash
@@ -24,11 +25,22 @@ This directory contains a self-contained Docker service intended to run on a Ras
    docker compose logs -f
    ```
 
+### Option B: Build Locally from Source
+
+1. **Transfer Files**: Copy this `rpi-collector/` directory to your Raspberry Pi.
+2. **Configure Environment**: Edit `config.py` (see [Configuration](#configuration) section below) or set overrides in `docker-compose.yml`.
+3. **Build & Deploy**:
+   ```bash
+   cd rpi-collector/
+   docker build -t ghcr.io/armaan4477/aquarium-collector:latest .
+   docker compose up -d
+   ```
+
 ---
 
 ## Configuration
 
-Before building or running the container, ensure the variables in [`config.py`](config.py) match your network setup:
+Every setting in [`config.py`](config.py) can be overridden via environment variables in [`docker-compose.yml`](docker-compose.yml) (or edited directly in `config.py` when building locally):
 
 | Key | Default | Notes |
 |---|---|---|
@@ -52,10 +64,10 @@ Before building or running the container, ensure the variables in [`config.py`](
 
 **Note**: SMTP credentials (sender, password, recipient) have no meaningful defaults in `config.py` and must be configured via the Web Dashboard. All email and SMTP settings persist across container rebuilds in the SQLite database (`collector_state` table); `config.py` values are only used as a fallback on the very first boot before anything has been saved to the DB.
 
-**Note**: If you modify `config.py` while the container is running, you must rebuild it for changes to take effect: `docker compose up -d --build`
+**Note**: If you change environment variables in `docker-compose.yml`, recreate the container with `docker compose up -d` (no rebuild needed). If you are building locally and edit `config.py` directly, rebuild the image first (`docker build -t ghcr.io/armaan4477/aquarium-collector:latest . && docker compose up -d`).
 
 > [!NOTE]
-> Email and SMTP settings saved via the Web Dashboard are stored in the SQLite database and take immediate effect. Only the `ESP32_*`, polling intervals, `API_PORT`, `DB_PATH`, `REQUEST_TIMEOUT`, and `RETENTION_DAYS` values require a container rebuild when changed in `config.py`.
+> Email and SMTP settings saved via the Web Dashboard are stored in the SQLite database and take immediate effect. Only the `ESP32_*`, polling intervals, `API_PORT`, `DB_PATH`, `REQUEST_TIMEOUT`, and `RETENTION_DAYS` values require recreating the container (or rebuilding when edited directly in `config.py`).
 
 ---
 

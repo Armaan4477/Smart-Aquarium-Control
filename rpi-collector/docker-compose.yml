@@ -1,9 +1,6 @@
 services:
   aquarium-collector:
-    build:
-      context: .
-      dockerfile: Dockerfile
-
+    image: ghcr.io/armaan4477/aquarium-collector:latest
     container_name: aquarium-collector
     restart: unless-stopped
 
@@ -12,11 +9,15 @@ services:
 
     volumes:
       - ./data:/data
-      - ./static:/app/static:ro
 
     environment:
       - PYTHONUNBUFFERED=1
       - TZ=Asia/Kolkata
+      # Optional overrides (defaults match config.py):
+      # - ESP32_IP=192.168.29.7
+      # - ESP32_PORT=82
+      # - ESP32_USER=Admin
+      # - ESP32_PASS=Admin
 
     networks:
       - proxy
