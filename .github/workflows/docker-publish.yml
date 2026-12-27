@@ -4,12 +4,11 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths:
       - "rpi-collector/**"
       - ".github/workflows/docker-publish.yml"
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 jobs:
