@@ -30,7 +30,7 @@
 #include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.2.1"
+#define FIRMWARE_VERSION "V21.3.0"
 #define FIRMWARE_DATE "27/12/2026"
 
 #include "page_main.h"
@@ -202,6 +202,7 @@ void deactivateRelay(int relayNum, bool manual);
 void checkSchedules();
 void checkScheduleslaunch();
 void checkTemporarySchedules();
+bool hasActiveEquipmentSchedule();
 void checkoverride1();
 void checkoverride2();
 void sendEmailWithLogs(const char* trigger);
@@ -424,6 +425,12 @@ const char* fallbackApPassword = "aquarium123";
 #define SMTP_PORT 465
 const char* emailSubject = "Aquarium Control Logs";
 
+enum OtaScheduleMode : uint8_t {
+  OTA_SCHED_NONE = 0,
+  OTA_SCHED_MIDNIGHT = 1,
+  OTA_SCHED_IDLE = 2
+};
+
 // --- System State Encapsulation ---
 struct SystemState {
   bool relay1State = false;
@@ -447,7 +454,7 @@ struct SystemState {
   bool rtcAvailable = false;
   bool spiffsInitialized = false;
   bool isApActive = false;
-  bool pendingScheduledUpdate = false;
+  OtaScheduleMode pendingUpdateMode = OTA_SCHED_NONE;
   bool otaInProgress = false;
 };
 static SystemState sysState;
@@ -2043,6 +2050,98 @@ void checkTemporarySchedules() {
   }
 
   xSemaphoreGive(configMutex);
+}
+
+// Returns true if any equipment schedule (Main, Wavemaker ON cycle, Temporary) or Feeding Mode is active.
+// Ignores OLED Display Schedule and physical switches.
+bool hasActiveEquipmentSchedule() {
+  bool feedingActive = false;
+  bool timeSync = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    feedingActive = sysState.feedingModeActive;
+    timeSync = sysState.validTimeSync;
+    xSemaphoreGive(stateMutex);
+  } else {
+    return true;
+  }
+
+  if (feedingActive) return true;
+
+  struct tm timeinfo;
+  bool haveTime = timeSync && getRTCTime(&timeinfo);
+
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+    return true;
+  }
+
+  // Any enabled temporary schedule is active or pending in RAM (rebooting would erase it)
+  for (size_t i = 0; i < tempScheduleCount; i++) {
+    if (temporarySchedules[i].enabled) {
+      xSemaphoreGive(configMutex);
+      return true;
+    }
+  }
+
+  bool anyMainEnabled = false;
+  for (size_t i = 0; i < scheduleCount; i++) {
+    if (schedules[i].relayNumber != 1 && schedules[i].enabled) {
+      anyMainEnabled = true;
+      break;
+    }
+  }
+  bool wmEnabled = wavemakerConfig.enabled;
+
+  if (!anyMainEnabled && !wmEnabled) {
+    xSemaphoreGive(configMutex);
+    return false;
+  }
+
+  if (!haveTime) {
+    xSemaphoreGive(configMutex);
+    return true;
+  }
+
+  unsigned long currentTime = (unsigned long)timeinfo.tm_hour * 60UL + (unsigned long)timeinfo.tm_min;
+  int weekdayIndex = timeinfo.tm_wday;
+  int prevDayIndex = (weekdayIndex + 6) % 7;
+
+  for (size_t i = 0; i < scheduleCount; i++) {
+    const Schedule& schedule = schedules[i];
+    if (schedule.relayNumber == 1 || !schedule.enabled) continue;
+
+    unsigned long onMinutes = (unsigned long)schedule.onHour * 60UL + (unsigned long)schedule.onMinute;
+    unsigned long offMinutes = (unsigned long)schedule.offHour * 60UL + (unsigned long)schedule.offMinute;
+
+    bool active = false;
+    if (offMinutes > onMinutes) {
+      active = schedule.daysOfWeek[weekdayIndex] && (currentTime >= onMinutes && currentTime < offMinutes);
+    } else if (offMinutes < onMinutes) {
+      active = (schedule.daysOfWeek[weekdayIndex] && currentTime >= onMinutes) ||
+               (schedule.daysOfWeek[prevDayIndex] && currentTime < offMinutes);
+    } else {
+      active = schedule.daysOfWeek[weekdayIndex];
+    }
+
+    if (active) {
+      xSemaphoreGive(configMutex);
+      return true;
+    }
+  }
+
+  if (wmEnabled) {
+    uint16_t slotCount = (wavemakerConfig.slotCount <= WAVEMAKER_MAX_SLOTS) ? wavemakerConfig.slotCount : 0;
+    for (uint16_t i = 0; i < slotCount; i++) {
+      if (isWavemakerSlotMinutesActive(wavemakerConfig.slots[i].onMinuteOfDay,
+                                       wavemakerConfig.slots[i].offMinuteOfDay,
+                                       (int)currentTime)) {
+        xSemaphoreGive(configMutex);
+        return true;
+      }
+    }
+  }
+
+  xSemaphoreGive(configMutex);
+  return false;
 }
 
 // --- Non-Blocking Sensor Polling Implementations ---
@@ -4281,17 +4380,24 @@ esp_err_t handleOtaPage(httpd_req_t* req) {
 
 esp_err_t handleOtaStatus(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
-  bool pending = false;
+  OtaScheduleMode pendingMode = OTA_SCHED_NONE;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    pending = sysState.pendingScheduledUpdate;
+    pendingMode = sysState.pendingUpdateMode;
     xSemaphoreGive(stateMutex);
   }
-  char buf[160];
+  bool pending = (pendingMode != OTA_SCHED_NONE);
+  const char* modeStr = (pendingMode == OTA_SCHED_MIDNIGHT) ? "midnight"
+                      : (pendingMode == OTA_SCHED_IDLE) ? "idle"
+                      : "none";
+  bool scheduleActive = hasActiveEquipmentSchedule();
+  char buf[224];
   snprintf(buf, sizeof(buf),
-           "{\"version\":\"%s\",\"date\":\"%s\",\"canRollback\":%s,\"pendingUpdate\":%s}",
+           "{\"version\":\"%s\",\"date\":\"%s\",\"canRollback\":%s,\"pendingUpdate\":%s,\"pendingMode\":\"%s\",\"scheduleActive\":%s}",
            FIRMWARE_VERSION, FIRMWARE_DATE,
            Update.canRollBack() ? "true" : "false",
-           pending ? "true" : "false");
+           pending ? "true" : "false",
+           modeStr,
+           scheduleActive ? "true" : "false");
   return httpdSend(req, 200, "application/json", buf, HTTPD_RESP_USE_STRLEN, true);
 }
 
@@ -4300,7 +4406,7 @@ esp_err_t handleRollback(httpd_req_t* req) {
   if (Update.canRollBack()) {
     if (Update.rollBack()) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        sysState.pendingScheduledUpdate = false;
+        sysState.pendingUpdateMode = OTA_SCHED_NONE;
         xSemaphoreGive(stateMutex);
       }
       storeLogEntry("Firmware Rollback Successful");
@@ -4320,12 +4426,12 @@ esp_err_t handleRollback(httpd_req_t* req) {
 
 esp_err_t handleCancelScheduledOta(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
-  bool pending = false;
+  OtaScheduleMode pendingMode = OTA_SCHED_NONE;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    pending = sysState.pendingScheduledUpdate;
+    pendingMode = sysState.pendingUpdateMode;
     xSemaphoreGive(stateMutex);
   }
-  if (!pending) {
+  if (pendingMode == OTA_SCHED_NONE) {
     return httpdSend(req, 400, "application/json", "{\"error\":\"No scheduled update pending\"}");
   }
   const esp_partition_t* running = esp_ota_get_running_partition();
@@ -4334,7 +4440,7 @@ esp_err_t handleCancelScheduledOta(httpd_req_t* req) {
     return httpdSend(req, 500, "application/json", "{\"error\":\"Failed to restore running boot partition\"}");
   }
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    sysState.pendingScheduledUpdate = false;
+    sysState.pendingUpdateMode = OTA_SCHED_NONE;
     xSemaphoreGive(stateMutex);
   }
   storeLogEntry("Scheduled firmware update cancelled");
@@ -4505,22 +4611,53 @@ esp_err_t handleOtaUpload(httpd_req_t* req) {
   }
   requestOledUpdate();
 
-  httpdSend(req, 200, "text/plain", (Update.hasError() || !updateStarted) ? "FAIL" : "OK", HTTPD_RESP_USE_STRLEN, true);
   if (updateStarted && !Update.hasError()) {
-    char schedVal[12];
-    bool isSched = (httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal)) && strcmp(schedVal, "true") == 0) || (httpdGetQueryParam(req, "scheduled", schedVal, sizeof(schedVal)) && strcmp(schedVal, "1") == 0);
-    if (isSched) {
+    char schedVal[16] = "";
+    bool hasScheduleParam = httpdGetQueryParam(req, "schedule", schedVal, sizeof(schedVal));
+    bool isMidnight = (hasScheduleParam && (strcmp(schedVal, "true") == 0 || strcmp(schedVal, "midnight") == 0)) ||
+                      (httpdGetQueryParam(req, "scheduled", schedVal, sizeof(schedVal)) && strcmp(schedVal, "1") == 0);
+    bool isIdle = hasScheduleParam && (strcmp(schedVal, "idle") == 0 || strcmp(schedVal, "no_schedule") == 0);
+
+    if (isMidnight) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        sysState.pendingScheduledUpdate = true;
+        sysState.pendingUpdateMode = OTA_SCHED_MIDNIGHT;
         xSemaphoreGive(stateMutex);
       }
       storeLogEntry("Firmware update scheduled for midnight");
+      httpdSend(req, 200, "text/plain", "OK", HTTPD_RESP_USE_STRLEN, true);
+    } else if (isIdle) {
+      if (hasActiveEquipmentSchedule()) {
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sysState.pendingUpdateMode = OTA_SCHED_IDLE;
+          xSemaphoreGive(stateMutex);
+        }
+        storeLogEntry("Firmware update scheduled for when no schedule is active");
+        httpdSend(req, 200, "text/plain", "OK", HTTPD_RESP_USE_STRLEN, true);
+      } else {
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sysState.pendingUpdateMode = OTA_SCHED_NONE;
+          xSemaphoreGive(stateMutex);
+        }
+        storeLogEntry("No active schedule; applying firmware update now");
+        httpdSend(req, 200, "text/plain", "OK_REBOOT", HTTPD_RESP_USE_STRLEN, true);
+        flushLogsToFs();
+        delay(100);
+        bootCrashCount = 0;
+        ESP.restart();
+      }
     } else {
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        sysState.pendingUpdateMode = OTA_SCHED_NONE;
+        xSemaphoreGive(stateMutex);
+      }
+      httpdSend(req, 200, "text/plain", "OK", HTTPD_RESP_USE_STRLEN, true);
       flushLogsToFs();
       delay(100);
       bootCrashCount = 0;
       ESP.restart();
     }
+  } else {
+    httpdSend(req, 200, "text/plain", "FAIL", HTTPD_RESP_USE_STRLEN, true);
   }
   return ESP_OK;
 }
@@ -5428,13 +5565,13 @@ void mainControlLoop(void* parameter) {
               attemptTimeSyncNonBlocking();
             }
 
-            bool schedUpdate = false;
+            OtaScheduleMode schedMode = OTA_SCHED_NONE;
             if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-              schedUpdate = sysState.pendingScheduledUpdate;
+              schedMode = sysState.pendingUpdateMode;
               xSemaphoreGive(stateMutex);
             }
 
-            if (schedUpdate) {
+            if (schedMode == OTA_SCHED_MIDNIGHT) {
               storeLogEntry("Executing scheduled firmware switch...");
               flushLogsToFs();
               delay(1000);
@@ -5466,6 +5603,20 @@ void mainControlLoop(void* parameter) {
         storeLogEntry("Startup Schedule Check Success");
         hasLaunchedSchedules = true;
         startupemail = false;
+      }
+
+      // Idle OTA Trigger: apply once no equipment schedule or feeding mode is active
+      OtaScheduleMode idleMode = OTA_SCHED_NONE;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        idleMode = sysState.pendingUpdateMode;
+        xSemaphoreGive(stateMutex);
+      }
+      if (idleMode == OTA_SCHED_IDLE && (!timeSync || hasLaunchedSchedules) && !hasActiveEquipmentSchedule()) {
+        storeLogEntry("No active schedule; executing scheduled firmware switch...");
+        flushLogsToFs();
+        delay(1000);
+        bootCrashCount = 0;
+        ESP.restart();
       }
     }
 
