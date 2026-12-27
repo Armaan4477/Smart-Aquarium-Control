@@ -204,6 +204,8 @@ The collector exposes a local API for data visualization and querying. All endpo
 | `GET` | `/api/esp32/backup` | Download `aquarium_complete_backup.json` (all ESP32 configs + Docker auth, allowlist & email settings) |
 | `POST` | `/api/esp32/restore/check`, `/api/esp32/restore` | Validate or restore a complete or ESP32-only backup (ESP32-only uploads reset Docker sections to blank/defaults) |
 | `POST` | `/api/esp32/ota_cancel` | Cancel a midnight-scheduled OTA firmware update on the ESP32 |
+| `GET` | `/api/esp32/ota/online_check` | On-demand check of the latest firmware artifact on GHCR (`aquarium-firmware`) |
+| `POST` | `/api/esp32/ota/online_update` | On-demand download + SHA-256 verification from GHCR and OTA flash to ESP32 |
 | `GET` | `/api/errors/status` | Cached ESP32 active and acknowledged error bitmasks for dashboard banners |
 | `ANY` | `/api/esp32/*` | Dedicated on-demand JSON/OTA/control forwarding to ESP32 port 82 |
 ---

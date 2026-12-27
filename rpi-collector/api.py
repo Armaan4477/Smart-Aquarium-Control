@@ -6,6 +6,7 @@ import base64
 import datetime
 import hashlib
 import io
+import json
 import logging
 import re
 
@@ -596,7 +597,7 @@ def esp32_reset():
     return _esp32_forward("/api/reset", "POST")
 
 
-_ota_progress = {"active": False, "percent": 0, "sent": 0, "total": 0}
+_ota_progress = {"active": False, "stage": "idle", "percent": 0, "sent": 0, "total": 0}
 
 
 @app.get("/api/esp32/ota_progress")
@@ -621,13 +622,8 @@ class _ProgressBytesIO(io.BytesIO):
         return chunk
 
 
-@app.post("/api/esp32/update")
-def esp32_ota_update():
-    if "update" not in request.files:
-        return jsonify({"error": "No firmware file provided"}), 400
-    f = request.files["update"]
-    data = f.read()
-    filename = f.filename or "firmware.bin"
+def _stream_firmware_to_esp32(data: bytes, filename: str, params) -> Response:
+    """Package raw firmware bytes as multipart/form-data and stream them to ESP32 port 82."""
     boundary = "----AquariumOtaBoundary7f3a9c"
     header = (
         f"--{boundary}\r\n"
@@ -639,6 +635,7 @@ def esp32_ota_update():
     total_len = len(payload)
 
     _ota_progress["active"] = True
+    _ota_progress["stage"] = "uploading"
     _ota_progress["percent"] = 0
     _ota_progress["sent"] = 0
     _ota_progress["total"] = total_len
@@ -652,7 +649,7 @@ def esp32_ota_update():
     try:
         resp = requests.post(
             url,
-            params=request.args,
+            params=params,
             data=stream,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             timeout=120,
@@ -665,6 +662,188 @@ def esp32_ota_update():
         return jsonify({"error": f"ESP32 OTA failed: {e}"}), 502
     finally:
         _ota_progress["active"] = False
+        _ota_progress["stage"] = "idle"
+
+
+def _ghcr_auth_headers(repo: str) -> dict:
+    """Obtain an anonymous pull bearer token for a public GHCR repository."""
+    tok_resp = requests.get(
+        f"https://ghcr.io/token?scope=repository:{repo}:pull",
+        timeout=config.REQUEST_TIMEOUT,
+    )
+    tok_resp.raise_for_status()
+    token = tok_resp.json().get("token")
+    if not token:
+        raise RuntimeError("GHCR did not return a pull token")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _ghcr_download_blob(repo: str, digest: str, headers: dict, max_bytes: int = 4 * 1024 * 1024) -> bytes:
+    """Download an OCI blob from GHCR and verify its sha256 digest."""
+    if not digest or not digest.startswith("sha256:"):
+        raise ValueError(f"Unsupported OCI digest: {digest}")
+    expected_hex = digest.split(":", 1)[1].lower()
+    resp = requests.get(
+        f"https://ghcr.io/v2/{repo}/blobs/{digest}",
+        headers=headers,
+        timeout=60,
+        stream=True,
+    )
+    resp.raise_for_status()
+    buf = io.BytesIO()
+    for chunk in resp.iter_content(chunk_size=65536):
+        if chunk:
+            buf.write(chunk)
+            if buf.tell() > max_bytes:
+                raise ValueError("Firmware blob exceeds maximum allowed size")
+    data = buf.getvalue()
+    actual_hex = hashlib.sha256(data).hexdigest().lower()
+    if actual_hex != expected_hex:
+        raise ValueError(f"SHA-256 mismatch (expected {expected_hex}, got {actual_hex})")
+    return data
+
+
+def _ghcr_inspect_firmware() -> tuple[str, dict, dict, dict]:
+    """Fetch OCI manifest and firmware.json metadata from GHCR on demand."""
+    repo = config.FIRMWARE_GHCR_REPO.strip().lower()
+    tag = config.FIRMWARE_GHCR_TAG.strip() or "latest"
+    headers = _ghcr_auth_headers(repo)
+    man_headers = {
+        **headers,
+        "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    }
+    man_resp = requests.get(
+        f"https://ghcr.io/v2/{repo}/manifests/{tag}",
+        headers=man_headers,
+        timeout=config.REQUEST_TIMEOUT,
+    )
+    if man_resp.status_code in (401, 403):
+        raise PermissionError("GHCR package is private or inaccessible (ensure aquarium-firmware is Public)")
+    if man_resp.status_code == 404:
+        raise FileNotFoundError(f"No firmware artifact found at ghcr.io/{repo}:{tag}")
+    man_resp.raise_for_status()
+    manifest = man_resp.json()
+
+    layers = manifest.get("layers", [])
+    meta_layer = None
+    bin_layer = None
+    for layer in layers:
+        title = (layer.get("annotations") or {}).get("org.opencontainers.image.title", "")
+        media = layer.get("mediaType", "")
+        if title == "firmware.json" or media == "application/json":
+            meta_layer = layer
+        elif title.endswith(".bin") or media == "application/octet-stream":
+            bin_layer = layer
+
+    if not bin_layer:
+        raise ValueError("OCI manifest does not contain a firmware .bin layer")
+
+    meta = {}
+    if meta_layer and meta_layer.get("digest"):
+        raw_meta = _ghcr_download_blob(repo, meta_layer["digest"], headers, max_bytes=256 * 1024)
+        meta = json.loads(raw_meta.decode("utf-8"))
+    else:
+        ann = manifest.get("annotations") or {}
+        meta = {
+            "version": ann.get("org.opencontainers.image.version", "unknown"),
+            "date": "unknown",
+            "sha256": (bin_layer.get("digest") or "").replace("sha256:", ""),
+            "size": bin_layer.get("size", 0),
+        }
+
+    return repo, headers, meta, bin_layer
+
+
+@app.post("/api/esp32/update")
+def esp32_ota_update():
+    if "update" not in request.files:
+        return jsonify({"error": "No firmware file provided"}), 400
+    f = request.files["update"]
+    data = f.read()
+    filename = f.filename or "firmware.bin"
+    return _stream_firmware_to_esp32(data, filename, request.args)
+
+
+@app.get("/api/esp32/ota/online_check")
+def esp32_ota_online_check():
+    """On-demand check of the latest firmware published on GHCR vs current ESP32 firmware."""
+    try:
+        repo, _, meta, bin_layer = _ghcr_inspect_firmware()
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except (requests.exceptions.RequestException, ValueError, RuntimeError) as e:
+        log.error("GHCR firmware check failed: %s", e)
+        return jsonify({"error": f"Failed to check online firmware: {e}"}), 502
+
+    current_version = None
+    current_date = None
+    try:
+        esp_resp = requests.get(
+            f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/ota_status",
+            timeout=config.REQUEST_TIMEOUT,
+        )
+        if esp_resp.ok:
+            esp_data = esp_resp.json()
+            current_version = esp_data.get("version")
+            current_date = esp_data.get("date")
+    except requests.exceptions.RequestException:
+        pass
+
+    remote_ver = meta.get("version")
+    up_to_date = bool(
+        current_version
+        and remote_ver
+        and current_version.strip().lower() == remote_ver.strip().lower()
+    )
+    return jsonify({
+        "repo": repo,
+        "tag": config.FIRMWARE_GHCR_TAG,
+        "version": remote_ver or "unknown",
+        "date": meta.get("date") or "unknown",
+        "size": meta.get("size") or bin_layer.get("size", 0),
+        "sha256": meta.get("sha256") or (bin_layer.get("digest") or "").replace("sha256:", ""),
+        "current_version": current_version,
+        "current_date": current_date,
+        "up_to_date": up_to_date,
+    })
+
+
+@app.post("/api/esp32/ota/online_update")
+def esp32_ota_online_update():
+    """Download the verified firmware .bin from GHCR on demand and flash it to the ESP32."""
+    _ota_progress["active"] = True
+    _ota_progress["stage"] = "downloading"
+    _ota_progress["percent"] = 0
+    _ota_progress["sent"] = 0
+    _ota_progress["total"] = 0
+
+    try:
+        repo, headers, meta, bin_layer = _ghcr_inspect_firmware()
+        digest = bin_layer.get("digest", "")
+        bin_data = _ghcr_download_blob(repo, digest, headers, max_bytes=4 * 1024 * 1024)
+        expected_meta_sha = (meta.get("sha256") or "").lower()
+        actual_sha = hashlib.sha256(bin_data).hexdigest().lower()
+        if expected_meta_sha and actual_sha != expected_meta_sha:
+            raise ValueError("Downloaded binary SHA-256 does not match firmware.json")
+        if len(bin_data) < 65536 or bin_data[0] != 0xE9:
+            raise ValueError("Downloaded file is not a valid ESP32 firmware image")
+    except PermissionError as e:
+        _ota_progress["active"] = False
+        _ota_progress["stage"] = "idle"
+        return jsonify({"error": str(e)}), 403
+    except FileNotFoundError as e:
+        _ota_progress["active"] = False
+        _ota_progress["stage"] = "idle"
+        return jsonify({"error": str(e)}), 404
+    except (requests.exceptions.RequestException, ValueError, RuntimeError) as e:
+        _ota_progress["active"] = False
+        _ota_progress["stage"] = "idle"
+        log.error("GHCR firmware download failed: %s", e)
+        return jsonify({"error": f"Failed to download online firmware: {e}"}), 502
+
+    return _stream_firmware_to_esp32(bin_data, "automation.ino.bin", request.args)
 
 
 @app.get("/api/esp32/logs")

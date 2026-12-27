@@ -62,20 +62,47 @@
         </div>
 
         <div class="card">
-            <h3>Upload Firmware (.bin)</h3>
+            <h3>Firmware Update</h3>
             <div class="info-note">
                 <strong>Tip:</strong> It is highly recommended to <a href="/backuprestore">backup your configuration</a> before performing an OTA update.
             </div>
-            <div class="form-group">
-                <label for="binFile">Compiled .bin File:</label>
-                <input type="file" id="binFile" accept=".bin">
+            <p style="margin-bottom:10px; color:var(--text-light);">Choose how you want to update the ESP32 firmware:</p>
+            <div class="actions-row" style="margin-bottom:16px;">
+                <button id="modeLocalBtn" class="btn btn-secondary" style="flex:1;" onclick="selectOtaMode('local')">Local Update (.bin File)</button>
+                <button id="modeOnlineBtn" class="btn btn-secondary" style="flex:1;" onclick="selectOtaMode('online')">Online Update (GitHub GHCR)</button>
             </div>
+
+            <div id="localSection" class="hidden">
+                <div class="form-group">
+                    <label for="binFile">Compiled .bin File:</label>
+                    <input type="file" id="binFile" accept=".bin">
+                </div>
+                <div class="actions-row">
+                    <button id="uploadNowBtn" class="button" style="flex:1; background-color:var(--success-color);" onclick="uploadFirmware(false)">Update Now</button>
+                    <button id="uploadSchedBtn" class="button" style="flex:1;" onclick="uploadFirmware(true)">Schedule for Midnight</button>
+                </div>
+            </div>
+
+            <div id="onlineSection" class="hidden">
+                <div style="padding:12px 14px; border:1px solid var(--border-color); border-radius:var(--border-radius); background:var(--surface-alt); margin-bottom:14px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+                        <strong style="color:var(--primary-color);">Online Release Info</strong>
+                        <button id="onlineRefreshBtn" class="btn btn-secondary btn-sm" onclick="checkOnlineFirmware()">Refresh</button>
+                    </div>
+                    <div class="relay-row"><span>Latest Version</span><strong id="onlineVer">--</strong></div>
+                    <div class="relay-row"><span>Build Date</span><strong id="onlineDate">--</strong></div>
+                    <div class="relay-row"><span>Binary Size</span><strong id="onlineSize">--</strong></div>
+                    <div class="relay-row"><span>SHA-256</span><strong id="onlineSha" style="font-family:monospace; font-size:0.85rem;">--</strong></div>
+                    <div class="relay-row"><span>Status</span><strong id="onlineStatus">Click Online Update to check...</strong></div>
+                </div>
+                <div class="actions-row">
+                    <button id="onlineNowBtn" class="button" style="flex:1; background-color:var(--success-color);" onclick="installOnlineFirmware(false)" disabled>Update Now</button>
+                    <button id="onlineSchedBtn" class="button" style="flex:1;" onclick="installOnlineFirmware(true)" disabled>Schedule for Midnight</button>
+                </div>
+            </div>
+
             <div id="progressWrap" class="progress-container hidden">
                 <div id="progressBar" class="progress-bar">0%</div>
-            </div>
-            <div class="actions-row">
-                <button id="uploadNowBtn" class="button" style="flex:1; background-color:var(--success-color);" onclick="uploadFirmware(false)">Update Now</button>
-                <button id="uploadSchedBtn" class="button" style="flex:1;" onclick="uploadFirmware(true)">Schedule for Midnight</button>
             </div>
             <span class="warning-text">Do not close this page or turn off the device during update!</span>
             <p id="otaMsg" style="margin-top:12px; color:var(--text-light); text-align:center;"></p>
@@ -83,6 +110,82 @@
     </div>
     <div id="toast"></div>
     <script>
+        let otaInProgress = false;
+        let onlineReady = false;
+
+        function setOtaBusy(busy) {
+            otaInProgress = busy;
+            ['modeLocalBtn', 'modeOnlineBtn', 'uploadNowBtn', 'uploadSchedBtn', 'onlineRefreshBtn'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.disabled = busy;
+            });
+            document.getElementById('onlineNowBtn').disabled = busy || !onlineReady;
+            document.getElementById('onlineSchedBtn').disabled = busy || !onlineReady;
+        }
+
+        function selectOtaMode(mode) {
+            if (otaInProgress) return;
+            const localBtn = document.getElementById('modeLocalBtn');
+            const onlineBtn = document.getElementById('modeOnlineBtn');
+            const localSec = document.getElementById('localSection');
+            const onlineSec = document.getElementById('onlineSection');
+
+            localBtn.className = 'btn ' + (mode === 'local' ? '' : 'btn-secondary');
+            onlineBtn.className = 'btn ' + (mode === 'online' ? '' : 'btn-secondary');
+            localSec.classList.toggle('hidden', mode !== 'local');
+            onlineSec.classList.toggle('hidden', mode !== 'online');
+            document.getElementById('otaMsg').textContent = '';
+
+            if (mode === 'online') {
+                checkOnlineFirmware();
+            }
+        }
+
+        function formatBytes(bytes) {
+            if (!bytes || bytes <= 0) return '--';
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+            return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+        }
+
+        async function checkOnlineFirmware() {
+            const statusEl = document.getElementById('onlineStatus');
+            const refreshBtn = document.getElementById('onlineRefreshBtn');
+            onlineReady = false;
+            document.getElementById('onlineNowBtn').disabled = true;
+            document.getElementById('onlineSchedBtn').disabled = true;
+            refreshBtn.disabled = true;
+            statusEl.textContent = 'Checking GHCR...';
+            statusEl.style.color = 'var(--text-light)';
+
+            try {
+                const d = await apiJson('/api/esp32/ota/online_check');
+                document.getElementById('onlineVer').textContent = d.version || '--';
+                document.getElementById('onlineDate').textContent = d.date || '--';
+                document.getElementById('onlineSize').textContent = formatBytes(d.size);
+                const shaEl = document.getElementById('onlineSha');
+                shaEl.textContent = d.sha256 ? (d.sha256.slice(0, 12) + '...') : '--';
+                shaEl.title = d.sha256 || '';
+
+                if (d.up_to_date) {
+                    statusEl.textContent = 'Up to date (same version installed)';
+                    statusEl.style.color = 'var(--success-color)';
+                } else {
+                    statusEl.textContent = 'Update available (' + (d.current_version || 'unknown') + ' \u2192 ' + (d.version || 'latest') + ')';
+                    statusEl.style.color = 'var(--warning-color)';
+                }
+                onlineReady = true;
+                document.getElementById('onlineNowBtn').disabled = false;
+                document.getElementById('onlineSchedBtn').disabled = false;
+            } catch (err) {
+                statusEl.textContent = 'Check failed: ' + err.message;
+                statusEl.style.color = 'var(--error-color)';
+                showToast('Online check failed: ' + err.message, 'error');
+            } finally {
+                refreshBtn.disabled = false;
+            }
+        }
+
         async function loadOtaStatus() {
             try {
                 const d = await apiJson('/api/esp32/ota_status');
@@ -123,20 +226,51 @@
             msg.textContent = 'ESP32 is taking longer than expected to reconnect. Please refresh the page.';
         }
 
+        function startEspProgressPoll(bar, msg) {
+            return setInterval(async () => {
+                try {
+                    const p = await apiJson('/api/esp32/ota_progress');
+                    if (p.active) {
+                        if (p.stage === 'downloading') {
+                            bar.style.width = '15%';
+                            bar.textContent = 'Downloading from GHCR...';
+                            msg.textContent = 'Downloading and verifying firmware from GHCR...';
+                        } else {
+                            const pct = p.percent || 0;
+                            bar.style.width = pct + '%';
+                            bar.textContent = pct < 100 ? ('Flashing ESP32: ' + pct + '%') : 'Finalizing...';
+                            msg.textContent = 'Streaming firmware to ESP32 over Wi-Fi (' + pct + '%)...';
+                        }
+                    }
+                } catch (e) {}
+            }, 300);
+        }
+
+        function handleOtaSuccess(isScheduled, bar, msg) {
+            bar.style.width = '100%';
+            bar.style.backgroundColor = 'var(--success-color)';
+            bar.textContent = 'Done';
+            if (isScheduled) {
+                msg.textContent = 'Update scheduled for midnight!';
+                document.getElementById('pendingBanner').classList.remove('hidden');
+                showToast('Update scheduled for midnight', 'success');
+            } else {
+                msg.textContent = 'Update successful! Waiting for ESP32 to reboot...';
+                waitForEsp32Reconnect('Update complete! ESP32 is back online.');
+            }
+        }
+
         function uploadFirmware(isScheduled) {
             const file = document.getElementById('binFile').files[0];
             if (!file || !file.name.endsWith('.bin')) {
                 return showToast('Please select a valid .bin file', 'error');
             }
 
-            const nowBtn = document.getElementById('uploadNowBtn');
-            const schedBtn = document.getElementById('uploadSchedBtn');
             const wrap = document.getElementById('progressWrap');
             const bar = document.getElementById('progressBar');
             const msg = document.getElementById('otaMsg');
 
-            nowBtn.disabled = true;
-            schedBtn.disabled = true;
+            setOtaBusy(true);
             wrap.classList.remove('hidden');
             bar.style.width = '0%';
             bar.style.backgroundColor = 'var(--success-color)';
@@ -148,20 +282,6 @@
 
             const xhr = new XMLHttpRequest();
             let progTimer = null;
-            const startEspProgressPoll = () => {
-                if (progTimer) return;
-                progTimer = setInterval(async () => {
-                    try {
-                        const p = await apiJson('/api/esp32/ota_progress');
-                        if (p.active) {
-                            const pct = p.percent || 0;
-                            bar.style.width = pct + '%';
-                            bar.textContent = pct < 100 ? ('Flashing ESP32: ' + pct + '%') : 'Finalizing...';
-                            msg.textContent = 'Streaming firmware to ESP32 over Wi-Fi (' + pct + '%)...';
-                        }
-                    } catch (e) {}
-                }, 300);
-            };
             const stopEspProgressPoll = () => {
                 if (progTimer) { clearInterval(progTimer); progTimer = null; }
             };
@@ -174,26 +294,16 @@
                         bar.textContent = 'Uploading: ' + pct + '%';
                     } else {
                         msg.textContent = 'Uploaded to Docker, flashing ESP32...';
-                        startEspProgressPoll();
+                        if (!progTimer) progTimer = startEspProgressPoll(bar, msg);
                     }
                 }
             });
 
             xhr.addEventListener('load', () => {
                 stopEspProgressPoll();
-                nowBtn.disabled = false;
-                schedBtn.disabled = false;
+                setOtaBusy(false);
                 if (xhr.status === 200 && xhr.responseText.trim() === 'OK') {
-                    bar.style.width = '100%';
-                    bar.textContent = 'Done';
-                    if (isScheduled) {
-                        msg.textContent = 'Update scheduled for midnight!';
-                        document.getElementById('pendingBanner').classList.remove('hidden');
-                        showToast('Update scheduled for midnight', 'success');
-                    } else {
-                        msg.textContent = 'Update successful! Waiting for ESP32 to reboot...';
-                        waitForEsp32Reconnect('Update complete! ESP32 is back online.');
-                    }
+                    handleOtaSuccess(isScheduled, bar, msg);
                 } else {
                     bar.style.backgroundColor = 'var(--error-color)';
                     bar.textContent = 'Failed';
@@ -204,8 +314,7 @@
 
             xhr.addEventListener('error', () => {
                 stopEspProgressPoll();
-                nowBtn.disabled = false;
-                schedBtn.disabled = false;
+                setOtaBusy(false);
                 bar.style.backgroundColor = 'var(--error-color)';
                 bar.textContent = 'Error';
                 msg.textContent = 'Network error during upload.';
@@ -214,6 +323,46 @@
 
             xhr.open('POST', '/api/esp32/update' + (isScheduled ? '?schedule=true' : ''), true);
             xhr.send(fd);
+        }
+
+        async function installOnlineFirmware(isScheduled) {
+            if (!onlineReady) return;
+            const wrap = document.getElementById('progressWrap');
+            const bar = document.getElementById('progressBar');
+            const msg = document.getElementById('otaMsg');
+
+            setOtaBusy(true);
+            wrap.classList.remove('hidden');
+            bar.style.width = '10%';
+            bar.style.backgroundColor = 'var(--success-color)';
+            bar.textContent = 'Starting...';
+            msg.textContent = 'Requesting online firmware from GHCR...';
+
+            const progTimer = startEspProgressPoll(bar, msg);
+            try {
+                const res = await fetch('/api/esp32/ota/online_update' + (isScheduled ? '?schedule=true' : ''), {
+                    method: 'POST',
+                });
+                const text = await res.text();
+                if (res.status === 200 && text.trim() === 'OK') {
+                    handleOtaSuccess(isScheduled, bar, msg);
+                } else {
+                    let errLabel = text;
+                    try { errLabel = JSON.parse(text).error || text; } catch (e) {}
+                    bar.style.backgroundColor = 'var(--error-color)';
+                    bar.textContent = 'Failed';
+                    msg.textContent = 'Online update failed: ' + (errLabel || ('HTTP ' + res.status));
+                    showToast('Online OTA failed: HTTP ' + res.status, 'error');
+                }
+            } catch (err) {
+                bar.style.backgroundColor = 'var(--error-color)';
+                bar.textContent = 'Error';
+                msg.textContent = 'Network error during online update: ' + err.message;
+                showToast('Online OTA failed: ' + err.message, 'error');
+            } finally {
+                clearInterval(progTimer);
+                setOtaBusy(false);
+            }
         }
 
         async function cancelScheduledOta() {

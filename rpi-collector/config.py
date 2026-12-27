@@ -51,4 +51,9 @@ DEFAULT_SMTP_HOST              = os.environ.get("DEFAULT_SMTP_HOST", "smtp.gmail
 DEFAULT_SMTP_PORT              = int(os.environ.get("DEFAULT_SMTP_PORT", 465))
 DEFAULT_SMTP_SUBJECT           = os.environ.get("DEFAULT_SMTP_SUBJECT", "Aquarium Control Logs")
 
+# ── Online ESP32 Firmware OTA (GHCR OCI Artifact) ──────────────────────────
+# Used strictly on-demand when the user clicks "Online Update" on /ota.
+FIRMWARE_GHCR_REPO = os.environ.get("FIRMWARE_GHCR_REPO", "armaan4477/aquarium-firmware")
+FIRMWARE_GHCR_TAG  = os.environ.get("FIRMWARE_GHCR_TAG", "latest")
+
 
