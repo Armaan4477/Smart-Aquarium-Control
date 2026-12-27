@@ -6,7 +6,25 @@ This document outlines the major version rewrites, feature additions and histori
 
 ## v21.x (Dec 2026)
 
-### v21.0.1 (23 Dec 2026) *(Current)*
+### v21.2.1 (27 Dec 2026) *(Current)*
+- **Wavemaker Periodic Interval Control (`automation/`, `rpi-collector/`)**:
+  - Replaced Relay 1 (`WaveMaker`) daily main schedule execution with a dedicated periodic interval engine (`WavemakerConfig` stored at `WAVEMAKER_CONFIG_ADDR` in EEPROM, precomputing up to `240` `{onMinuteOfDay, offMinuteOfDay}` cycles on Save across active Start/End time windows, including overnight wrap, so power loss preserves exact schedule timings).
+  - Kept Temporary Schedules unchanged for all relays (including WaveMaker), removed WaveMaker from the Main Schedules relay dropdown (preserving deletion for any leftover legacy Relay 1 schedules), guarded `POST /schedule/add` & `POST /schedule/edit` against `relay == 1`, and added an info banner linking to `/wavemaker`.
+  - Added the **Wavemaker Control** page (`automation/page_wavemaker.h` & `rpi-collector/static/wavemaker.html`) under **Device Settings -> Hardware Setup** on both UIs, plus `GET`/`POST /api/wavemaker` on ESP32 ports 80 & 82 (`max_uri_handlers = 68`), `/api/esp32/wavemaker` + `/api/esp32/wavemaker/save` in `rpi-collector/api.py`, live cycle preview, Stored Cycle Schedule display, and yellow unsaved-change indicators (`.changed-indicator` / `.changes-pending`).
+- **Cross-Compatible Complete System Backup & Restore (`automation/`, `rpi-collector/`)**:
+  - Added `wavemakerConfig`, zero-heap JSON string escaping (`jsonEscapeCopy`), zero-initialized day arrays, clamped `overrideMode`, and safe `displaySchedule.enabled` fallback in `automation/automation.ino`, and bumped `httpBodyBuf` and `sharedLargeJsonAlloc` to `16 KB`.
+  - Updated ESP32 `handleRestoreCheck()` and `page_backup_restore.h` (`stripDockerBackupFields`) so uploading Docker's complete backup directly to the ESP32 cleanly skips Docker-only keys (`backupType`, `dockerAuthConfig`, `dockerAllowedIPs`, `dockerEmailConfig`) without failing.
+  - Updated Docker `rpi-collector/api.py` & `rpi-collector/static/backup_restore.html` to export **`aquarium_complete_backup.json`** (ESP32 configs + Docker auth, IP allowlist & collector SMTP configs), fix backup validation feedback (`backupVersion`, `currentVersion`, `versionMismatch`, `missingFields`, `dockerResetFields`, `ignoredFields`), and reset omitted Docker sections to blank/defaults when an ESP32-only `aquarium_backup.json` is uploaded to Docker.
+
+### v21.1.2 (23 Dec 2026)
+- **OTA Scheduling Cancellation, OLED Protection & I2C Optimization (`automation/`, `rpi-collector/`)**:
+  - Added `POST /api/ota_cancel` and Cancel Scheduled Update UI, streaming OTA upload/flash progress with auto-refresh after reboot, and dedicated `"OTA UPDATE / IN PROGRESS..."` screen on the OLED.
+  - Deduplicated SH1106 I2C OLED updates in `updateOLED()` and `mainControlLoop()` (`resolveOledLayout`, formatted 1-decimal slot comparison, separated contrast vs pixel changes, single blanking on OFF, and OTA/blink isolation).
+  - Enabled immediate Port 80 WebUI startup when Access Point mode is active, re-enabled ESP32 hardware brownout reset after setup, and documented architectural rules in `AGENTS.md`.
+- **Dashboard & UI Parity (`automation/page_main.h`, `rpi-collector/static/`)**:
+  - Added real-time client uptime and header RTC clock ticking, cached `/api/errors/status` dynamic error/acknowledgement banners with named error labels, Sensor Control auto-saving toggles, `initDirtyTracker` yellow unsaved-change indicators across subpages, Wi-Fi status SSID/RSSI forwarding, AMOLED pure-black mobile dark mode (`<= 768px`), ESP32-matched back buttons, and auto-hiding single-sensor temperature card layout with scaled typography across both dashboards.
+
+### v21.0.1 (23 Dec 2026)
 - **ArduinoJson `StaticJsonAllocator` OOM Fix (`automation/automation.ino`)**:
   - Defined `#define ARDUINOJSON_POOL_CAPACITY 16` before `#include <ArduinoJson.h>` so ArduinoJson v7 variant pools fit within `StaticJsonAllocator<512/1024>` on 32-bit ESP32, fixing `"Invalid request"` / `"Invalid JSON"` errors across schedule add/edit/update, display control, and other JSON POST endpoints.
   - Added `.isNull()` guards in `handleEditSchedule()` and bumped `StaticJsonAllocator` capacities for `handleGetEmailConfig`, `handleGetAutoRebootConfig` (`1024`), and `handleSaveIpAllowlist` (`2048`).
