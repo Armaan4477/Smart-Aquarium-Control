@@ -17,6 +17,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      GHCR_DELETE_TOKEN: ${{ secrets.GHCR_DELETE_TOKEN }}
 
     steps:
       - name: Check out repository
@@ -50,5 +52,17 @@ jobs:
           file: ./rpi-collector/Dockerfile
           platforms: linux/arm64
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Delete previous image versions
+        if: ${{ env.GHCR_DELETE_TOKEN != '' }}
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: aquarium-collector
+          package-type: container
+          min-versions-to-keep: 1
+          delete-only-untagged-versions: false
+          token: ${{ env.GHCR_DELETE_TOKEN }}
