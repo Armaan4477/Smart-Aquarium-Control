@@ -1,0 +1,47 @@
+name: Auto Tag Version
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  tag:
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Create and push version tag
+        run: |
+          RAW_VER=$(sed -nE 's/^[[:space:]]*#define[[:space:]]+FIRMWARE_VERSION[[:space:]]+"([^"]+)".*/\1/p' automation/automation.ino | head -n 1)
+          FW_DATE=$(sed -nE 's/^[[:space:]]*#define[[:space:]]+FIRMWARE_DATE[[:space:]]+"([^"]+)".*/\1/p' automation/automation.ino | head -n 1)
+
+          if [ -z "$RAW_VER" ]; then
+            echo "FIRMWARE_VERSION not found in automation/automation.ino"
+            exit 1
+          fi
+
+          # Normalize leading 'V' -> 'v' to match existing repo tags (e.g. V21.3.0 -> v21.3.0)
+          TAG="v${RAW_VER#[Vv]}"
+
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "Invalid version tag format: $TAG"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          MSG="Tag ${TAG}"
+          if [ -n "$FW_DATE" ]; then
+            MSG="Tag ${TAG} (${FW_DATE})"
+          fi
+
+          git tag -f -a "$TAG" -m "$MSG"
+          git push --force origin "refs/tags/${TAG}"
+          echo "Pushed tag ${TAG} to HEAD (overwrote if existing, no release created)."
