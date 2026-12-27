@@ -10,7 +10,7 @@ This directory contains a self-contained Docker service intended to run on a Ras
 
 ### Option A: Pre-built Image from GHCR (Recommended)
 
-Pre-built multi-arch images (`linux/arm64` and `linux/amd64`) are published automatically to GitHub Container Registry via [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml).
+Pre-built `linux/arm64` images (for Raspberry Pi 5 / 64-bit ARM) are published automatically to GitHub Container Registry via [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml).
 
 1. **Copy `docker-compose.yml`**: Place [`docker-compose.yml`](docker-compose.yml) in a folder on your Raspberry Pi (e.g. `~/aquarium-collector/`).
 2. **Configure Environment**: Set any overrides you need (such as `ESP32_IP`) under `environment:` in `docker-compose.yml`.

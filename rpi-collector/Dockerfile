@@ -1,6 +1,6 @@
 # ── Build stage ────────────────────────────────────────────────────────────
-# Matches Pi's Python 3.13; creates a venv and installs deps into it.
-FROM python:3.13-slim AS builder
+# Python 3.14 slim (Debian Trixie); creates a venv and installs deps into it.
+FROM python:3.14-slim AS builder
 
 WORKDIR /app
 
@@ -14,7 +14,7 @@ RUN .venv/bin/pip install --no-cache-dir --upgrade pip \
  && .venv/bin/pip install --no-cache-dir -r requirements.txt
 
 # ── Runtime stage ──────────────────────────────────────────────────────────
-FROM python:3.13-slim
+FROM python:3.14-slim
 
 WORKDIR /app
 
