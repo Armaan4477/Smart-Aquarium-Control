@@ -6,7 +6,15 @@ This document outlines the major version rewrites, feature additions and histori
 
 ## v21.x (Dec 2026)
 
-### v21.2.1 (27 Dec 2026) *(Current)*
+### v21.3.0 (27 Dec 2026) *(Current)*
+- **Idle / No-Schedule-Active OTA Updates (`automation/`, `rpi-collector/`)**:
+  - Replaced `bool pendingScheduledUpdate` with `OtaScheduleMode` (`OTA_SCHED_NONE`, `OTA_SCHED_MIDNIGHT`, `OTA_SCHED_IDLE`) in `automation/automation.ino`, and added `hasActiveEquipmentSchedule()` to block deferred idle reboots while any Main Schedule (including overnight wrap), Wavemaker ON cycle slot, enabled Temporary Schedule, or Feeding Mode is active (ignoring the OLED Display Schedule and physical override switches).
+  - Updated `handleOtaUpload()` (`/update?schedule=idle`), `handleOtaStatus()` (`pendingMode`, `scheduleActive`), `handleCancelScheduledOta()`, and the 1-second loop in `automation/automation.ino` to either apply immediately (`OK_REBOOT`) when idle or automatically trigger the firmware switch once all equipment schedules and Feeding Mode finish.
+  - Added the **Update When No Schedule Active** button and mode-aware pending banners to `automation/page_ota.h` and `rpi-collector/static/ota.html` (across both Local `.bin` and Online GHCR update modes).
+- **Online GHCR Firmware Updates (`rpi-collector/`)**:
+  - Added on-demand GHCR OCI firmware checking (`GET /api/esp32/ota/online_check`) and SHA-256-verified download and streaming OTA flashing (`POST /api/esp32/ota/online_update`) in `rpi-collector/api.py`, `rpi-collector/config.py`, and `rpi-collector/static/ota.html`.
+
+### v21.2.1 (27 Dec 2026)
 - **Wavemaker Periodic Interval Control (`automation/`, `rpi-collector/`)**:
   - Replaced Relay 1 (`WaveMaker`) daily main schedule execution with a dedicated periodic interval engine (`WavemakerConfig` stored at `WAVEMAKER_CONFIG_ADDR` in EEPROM, precomputing up to `240` `{onMinuteOfDay, offMinuteOfDay}` cycles on Save across active Start/End time windows, including overnight wrap, so power loss preserves exact schedule timings).
   - Kept Temporary Schedules unchanged for all relays (including WaveMaker), removed WaveMaker from the Main Schedules relay dropdown (preserving deletion for any leftover legacy Relay 1 schedules), guarded `POST /schedule/add` & `POST /schedule/edit` against `relay == 1`, and added an info banner linking to `/wavemaker`.
