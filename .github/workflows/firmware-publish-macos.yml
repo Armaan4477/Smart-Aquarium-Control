@@ -1,0 +1,123 @@
+name: Publish ESP32 Firmware to GHCR (macOS)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-push:
+    runs-on: macos-26
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GHCR_DELETE_TOKEN: ${{ secrets.GHCR_DELETE_TOKEN }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache ESP32 core and Arduino libraries
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/Library/Arduino15
+            ~/Documents/Arduino/libraries
+          key: arduino-esp32-4.0.0-macos-${{ hashFiles('.github/workflows/firmware-publish-macos.yml') }}
+
+      - name: Install ESP32 core and libraries
+        run: |
+          if [ ! -d "$HOME/Library/Arduino15/packages/esp32/hardware/esp32/4.0.0" ] || [ ! -d "$HOME/Documents/Arduino/libraries/ReadyMail" ]; then
+            arduino-cli config init --overwrite
+            arduino-cli config set directories.data "$HOME/Library/Arduino15"
+            arduino-cli config set directories.user "$HOME/Documents/Arduino"
+            arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+            arduino-cli core update-index
+            arduino-cli core install esp32:esp32@4.0.0
+            arduino-cli lib install \
+              "Adafruit BusIO@1.17.4" \
+              "Adafruit GFX Library@2.0.1" \
+              "Adafruit NeoPixel@1.16.0" \
+              "Adafruit SH110X@2.1.15" \
+              "ArduinoJson@7.4.3" \
+              "DallasTemperature@4.1.0" \
+              "OneWire@2.3.8" \
+              "RTClib@2.1.4" \
+              "ReadyMail@0.4.3" \
+              "Time@1.6.1" \
+              "WebSockets@2.7.2"
+          fi
+
+      - name: Compile ESP32 firmware
+        run: |
+          mkdir -p dist
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32:UploadSpeed=921600,CPUFreq=240,FlashFreq=80,FlashMode=qio,FlashSize=4M,PartitionScheme=min_spiffs,DebugLevel=none,PSRAM=disabled,LoopCore=1,EventsCore=1,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default" \
+            --output-dir dist \
+            automation
+
+      - name: Generate firmware metadata
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re
+
+          with open("automation/automation.ino", "r", encoding="utf-8") as f:
+              src = f.read()
+
+          ver_m = re.search(r'#define\s+FIRMWARE_VERSION\s+"([^"]+)"', src)
+          date_m = re.search(r'#define\s+FIRMWARE_DATE\s+"([^"]+)"', src)
+          version = ver_m.group(1) if ver_m else "unknown"
+          date = date_m.group(1) if date_m else "unknown"
+
+          bin_path = "dist/automation.ino.bin"
+          with open(bin_path, "rb") as f:
+              data = f.read()
+          sha256 = hashlib.sha256(data).hexdigest()
+
+          meta = {
+              "version": version,
+              "date": date,
+              "sha256": sha256,
+              "size": len(data),
+          }
+          with open("dist/firmware.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"date={date}\n")
+              out.write(f"sha256={sha256}\n")
+          print("Generated firmware.json:", meta)
+          PY
+
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@v2
+
+      - name: Push firmware artifact to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io --username "${{ github.actor }}" --password-stdin
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          cd dist
+          oras push "ghcr.io/${OWNER}/aquarium-firmware:latest,sha-${SHORT_SHA}" \
+            --artifact-type "application/vnd.smart-aquarium.firmware.v1" \
+            --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "org.opencontainers.image.revision=${{ github.sha }}" \
+            --annotation "org.opencontainers.image.version=${{ steps.meta.outputs.version }}" \
+            --annotation "org.opencontainers.image.description=ESP32 Smart Aquarium Controller OTA Firmware (${{ steps.meta.outputs.version }} - ${{ steps.meta.outputs.date }})" \
+            firmware.json:application/json \
+            automation.ino.bin:application/octet-stream
+
+      - name: Delete previous firmware versions
+        if: ${{ env.GHCR_DELETE_TOKEN != '' }}
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: aquarium-firmware
+          package-type: container
+          min-versions-to-keep: 1
+          delete-only-untagged-versions: false
+          token: ${{ env.GHCR_DELETE_TOKEN }}
