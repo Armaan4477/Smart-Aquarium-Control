@@ -30,13 +30,14 @@
 #include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.1.2"
-#define FIRMWARE_DATE "23/12/2026"
+#define FIRMWARE_VERSION "V21.2.0"
+#define FIRMWARE_DATE "27/12/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
 #include "page_docker_config.h"
 #include "page_display_ctrl.h"
+#include "page_wavemaker.h"
 #include "page_logs.h"
 #include "page_temp_ctrl.h"
 #include "page_temp_schedules.h"
@@ -335,6 +336,25 @@ struct AutoRebootConfig {
   bool days[7];
 };
 
+#define WAVEMAKER_MAX_SLOTS 240
+struct WavemakerSlot {
+  uint16_t onMinuteOfDay;   // 0..1439
+  uint16_t offMinuteOfDay;  // 1..2879 (>1440 wraps past midnight)
+};
+
+struct WavemakerConfig {
+  uint8_t magic;  // 0x57 marks initialized Wavemaker interval config
+  bool enabled;
+  uint8_t startHour;
+  uint8_t startMinute;
+  uint8_t endHour;
+  uint8_t endMinute;
+  uint16_t activationMinutes;
+  uint16_t intervalMinutes;
+  uint16_t slotCount;
+  WavemakerSlot slots[WAVEMAKER_MAX_SLOTS];
+};
+
 struct AllowedIP {
   char ip[16];
   char note[16];
@@ -372,11 +392,13 @@ const int NTP_CONFIG_ADDR = WIFI_CONFIG_ADDR + sizeof(WifiConfig) + 1;
 const int IP_ALLOWLIST_ADDR = NTP_CONFIG_ADDR + sizeof(NtpConfig) + 1;
 const int MAX_ALLOWED_IPS = 20;
 const int AUTO_REBOOT_CONFIG_ADDR = IP_ALLOWLIST_ADDR + 1 + (MAX_ALLOWED_IPS * sizeof(AllowedIP));
+const int WAVEMAKER_CONFIG_ADDR = AUTO_REBOOT_CONFIG_ADDR + sizeof(AutoRebootConfig) + 1;
 
 // --- Global Config & Static Collections (Zero-Heap) ---
 WifiConfig wifiConfig;
 NtpConfig ntpConfig;
 AutoRebootConfig autoRebootConfig;
+WavemakerConfig wavemakerConfig;
 CalibrationData sensorCalibration = { 0.0f, 0.0f, true, true, 0xC1, 0 };
 DisplaySchedule displaySchedule = { 0xDA, 100, 0xB1, 8, 0, 22, 0, 0, true, 0, 0xD2 };
 EmailConfig emailConfig = { 0xE2, false, "", "", "" };
@@ -1690,6 +1712,83 @@ void loadAutoRebootConfig() {
   }
 }
 
+inline uint32_t countWavemakerCycles(uint8_t startH, uint8_t startM, uint8_t endH, uint8_t endM,
+                                     uint16_t actMin, uint16_t ivlMin, uint32_t* outWindowLen = nullptr) {
+  int startMin = (int)startH * 60 + (int)startM;
+  int endMin = (int)endH * 60 + (int)endM;
+  if (startMin == endMin || actMin < 1 || ivlMin < 1) return 0;
+  uint32_t windowLen = (endMin > startMin) ? (uint32_t)(endMin - startMin) : (uint32_t)((1440 - startMin) + endMin);
+  if (outWindowLen) *outWindowLen = windowLen;
+  uint32_t step = (uint32_t)actMin + (uint32_t)ivlMin;
+  return (windowLen + step - 1) / step;
+}
+
+inline bool isWavemakerSlotMinutesActive(uint16_t onMin, uint16_t offMin, int curMin) {
+  if (offMin <= 1440) {
+    return (curMin >= (int)onMin && curMin < (int)offMin);
+  }
+  return (curMin >= (int)onMin || curMin < (int)(offMin - 1440));
+}
+
+bool populateWavemakerConfig(bool enabled, uint8_t startH, uint8_t startM,
+                             uint8_t endH, uint8_t endM,
+                             uint16_t actMin, uint16_t ivlMin) {
+  if (startH > 23 || startM > 59 || endH > 23 || endM > 59) return false;
+  if (actMin < 1 || actMin > 1440 || ivlMin < 1 || ivlMin > 1440) return false;
+  uint32_t windowLen = 0;
+  uint32_t needed = countWavemakerCycles(startH, startM, endH, endM, actMin, ivlMin, &windowLen);
+  if (needed == 0 || needed > WAVEMAKER_MAX_SLOTS) return false;
+
+  uint32_t startMin = (uint32_t)startH * 60 + (uint32_t)startM;
+  uint32_t step = (uint32_t)actMin + (uint32_t)ivlMin;
+  uint16_t count = 0;
+  for (uint32_t t = 0; t < windowLen && count < WAVEMAKER_MAX_SLOTS; t += step) {
+    uint32_t runLen = actMin;
+    if (t + runLen > windowLen) runLen = windowLen - t;
+    uint32_t absStart = startMin + t;
+    uint32_t absEnd = absStart + runLen;
+    if (absStart >= 1440) {
+      absStart -= 1440;
+      absEnd -= 1440;
+    }
+    wavemakerConfig.slots[count].onMinuteOfDay = (uint16_t)absStart;
+    wavemakerConfig.slots[count].offMinuteOfDay = (uint16_t)absEnd;
+    count++;
+  }
+  wavemakerConfig.magic = 0x57;
+  wavemakerConfig.enabled = enabled;
+  wavemakerConfig.startHour = startH;
+  wavemakerConfig.startMinute = startM;
+  wavemakerConfig.endHour = endH;
+  wavemakerConfig.endMinute = endM;
+  wavemakerConfig.activationMinutes = actMin;
+  wavemakerConfig.intervalMinutes = ivlMin;
+  wavemakerConfig.slotCount = count;
+  return true;
+}
+
+void saveWavemakerConfig() {
+  wavemakerConfig.magic = 0x57;
+  EEPROM.put(WAVEMAKER_CONFIG_ADDR, wavemakerConfig);
+  EEPROM.commit();
+  storeLogEntry("Wavemaker interval settings saved to EEPROM");
+}
+
+void loadWavemakerConfig() {
+  WavemakerConfig stored;
+  EEPROM.get(WAVEMAKER_CONFIG_ADDR, stored);
+  if (stored.magic == 0x57 && stored.startHour <= 23 && stored.startMinute <= 59 &&
+      stored.endHour <= 23 && stored.endMinute <= 59 &&
+      stored.activationMinutes >= 1 && stored.activationMinutes <= 1440 &&
+      stored.intervalMinutes >= 1 && stored.intervalMinutes <= 1440 &&
+      stored.slotCount <= WAVEMAKER_MAX_SLOTS) {
+    wavemakerConfig = stored;
+  } else {
+    populateWavemakerConfig(false, 10, 0, 22, 0, 5, 60);
+    saveWavemakerConfig();
+  }
+}
+
 // --- Emergency Physical Switch Debounce Engine (With True State Restoration) ---
 void checkoverride1() {
   bool currentReading = (digitalRead(switch1Pin) == LOW);
@@ -1792,12 +1891,28 @@ void checkSchedules() {
 
   for (size_t i = 0; i < scheduleCount; i++) {
     const Schedule& schedule = schedules[i];
+    if (schedule.relayNumber == 1) continue;  // Relay 1 (WaveMaker) follows Wavemaker Control
     if (!schedule.enabled || !schedule.daysOfWeek[weekdayIndex]) continue;
 
     if (hours == schedule.onHour && minutes == schedule.onMinute) {
       activateRelay(schedule.relayNumber, false);
     } else if (hours == schedule.offHour && minutes == schedule.offMinute) {
       deactivateRelay(schedule.relayNumber, false);
+    }
+  }
+
+  if (wavemakerConfig.enabled) {
+    int curMin = hours * 60 + minutes;
+    uint16_t slotCount = (wavemakerConfig.slotCount <= WAVEMAKER_MAX_SLOTS) ? wavemakerConfig.slotCount : 0;
+    for (uint16_t i = 0; i < slotCount; i++) {
+      if ((int)wavemakerConfig.slots[i].onMinuteOfDay == curMin) {
+        activateRelay(1, false);
+        break;
+      }
+      if ((int)(wavemakerConfig.slots[i].offMinuteOfDay % 1440) == curMin) {
+        deactivateRelay(1, false);
+        break;
+      }
     }
   }
 
@@ -1820,6 +1935,7 @@ void checkScheduleslaunch() {
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     for (size_t i = 0; i < scheduleCount; i++) {
       const Schedule& schedule = schedules[i];
+      if (schedule.relayNumber == 1) continue;  // Relay 1 (WaveMaker) follows Wavemaker Control
       if (!schedule.enabled || !schedule.daysOfWeek[weekdayIndex]) continue;
 
       unsigned long onMinutes = schedule.onHour * 60 + schedule.onMinute;
@@ -1832,9 +1948,20 @@ void checkScheduleslaunch() {
         shouldBeOn = (currentTime >= onMinutes || currentTime < offMinutes);
       }
 
-      if (schedule.relayNumber == 1) relay1ShouldBeOn |= shouldBeOn;
-      else if (schedule.relayNumber == 2) relay2ShouldBeOn |= shouldBeOn;
+      if (schedule.relayNumber == 2) relay2ShouldBeOn |= shouldBeOn;
       else if (schedule.relayNumber == 3) relay3ShouldBeOn |= shouldBeOn;
+    }
+
+    if (wavemakerConfig.enabled) {
+      uint16_t slotCount = (wavemakerConfig.slotCount <= WAVEMAKER_MAX_SLOTS) ? wavemakerConfig.slotCount : 0;
+      for (uint16_t i = 0; i < slotCount; i++) {
+        if (isWavemakerSlotMinutesActive(wavemakerConfig.slots[i].onMinuteOfDay,
+                                         wavemakerConfig.slots[i].offMinuteOfDay,
+                                         (int)currentTime)) {
+          relay1ShouldBeOn = true;
+          break;
+        }
+      }
     }
     xSemaphoreGive(configMutex);
   } else {
@@ -2477,13 +2604,32 @@ esp_err_t handleBackupRestorePage(httpd_req_t* req) {
   return httpdSend(req, 200, "text/html", page_backup_restore, HTTPD_RESP_USE_STRLEN, true);
 }
 
+void jsonEscapeCopy(char* dst, size_t dstSize, const char* src) {
+  if (!dst || dstSize == 0) return;
+  size_t pos = 0;
+  if (src) {
+    while (*src && pos + 1 < dstSize) {
+      char c = *src++;
+      if (c == '"' || c == '\\') {
+        if (pos + 2 >= dstSize) break;
+        dst[pos++] = '\\';
+        dst[pos++] = c;
+      } else if ((unsigned char)c >= 0x20) {
+        dst[pos++] = c;
+      }
+    }
+  }
+  dst[pos] = '\0';
+}
+
 // Zero-heap streaming backup response
 esp_err_t handleBackup(httpd_req_t* req) {
   httpd_resp_set_status(req, "200 OK");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Connection", "close");
 
-  char chunk[256];
+  char chunk[512];
+  char e1[128], e2[128], e3[128], e4[128];
   snprintf(chunk, sizeof(chunk), "{\"version\":\"%s\",\"schedules\":[", FIRMWARE_VERSION);
   httpd_resp_sendstr_chunk(req, chunk);
 
@@ -2491,8 +2637,8 @@ esp_err_t handleBackup(httpd_req_t* req) {
     for (size_t i = 0; i < scheduleCount; i++) {
       const Schedule& s = schedules[i];
       snprintf(chunk, sizeof(chunk),
-               "%s{\"relayNumber\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"enabled\":%s,\"daysOfWeek\":[%s,%s,%s,%s,%s,%s,%s]}",
-               (i > 0) ? "," : "", s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
+               "%s{\"id\":%d,\"relayNumber\":%d,\"onHour\":%d,\"onMinute\":%d,\"offHour\":%d,\"offMinute\":%d,\"enabled\":%s,\"daysOfWeek\":[%s,%s,%s,%s,%s,%s,%s]}",
+               (i > 0) ? "," : "", s.id, s.relayNumber, s.onHour, s.onMinute, s.offHour, s.offMinute,
                s.enabled ? "true" : "false",
                s.daysOfWeek[0] ? "true" : "false", s.daysOfWeek[1] ? "true" : "false",
                s.daysOfWeek[2] ? "true" : "false", s.daysOfWeek[3] ? "true" : "false",
@@ -2519,26 +2665,36 @@ esp_err_t handleBackup(httpd_req_t* req) {
            displaySchedule.enabled ? "true" : "false");
   httpd_resp_sendstr_chunk(req, chunk);
 
+  jsonEscapeCopy(e1, sizeof(e1), emailConfig.senderAccount);
+  jsonEscapeCopy(e2, sizeof(e2), emailConfig.senderPassword);
+  jsonEscapeCopy(e3, sizeof(e3), emailConfig.recipient);
   snprintf(chunk, sizeof(chunk), "\"emailConfig\":{\"enabled\":%s,\"senderAccount\":\"%s\",\"senderPassword\":\"%s\",\"recipient\":\"%s\"},",
-           emailConfig.enabled ? "true" : "false", emailConfig.senderAccount, emailConfig.senderPassword, emailConfig.recipient);
+           emailConfig.enabled ? "true" : "false", e1, e2, e3);
   httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"dockerConfig\":{\"enabled\":%s},", dockerConfig.enabled ? "true" : "false");
   httpd_resp_sendstr_chunk(req, chunk);
 
-  snprintf(chunk, sizeof(chunk), "\"authConfig\":{\"username\":\"%s\",\"password\":\"%s\"},", authConfig.username, authConfig.password);
+  jsonEscapeCopy(e1, sizeof(e1), authConfig.username);
+  jsonEscapeCopy(e2, sizeof(e2), authConfig.password);
+  snprintf(chunk, sizeof(chunk), "\"authConfig\":{\"username\":\"%s\",\"password\":\"%s\"},", e1, e2);
   httpd_resp_sendstr_chunk(req, chunk);
 
   const char* curApSsid = strlen(wifiConfig.apSsid) > 0 ? wifiConfig.apSsid : fallbackApSsid;
   const char* curApPw = strlen(wifiConfig.apPassword) > 0 ? wifiConfig.apPassword : fallbackApPassword;
+  jsonEscapeCopy(e1, sizeof(e1), wifiConfig.ssid);
+  jsonEscapeCopy(e2, sizeof(e2), wifiConfig.password);
+  jsonEscapeCopy(e3, sizeof(e3), curApSsid);
+  jsonEscapeCopy(e4, sizeof(e4), curApPw);
   snprintf(chunk, sizeof(chunk), "\"wifiConfig\":{\"ssid\":\"%s\",\"password\":\"%s\",\"apSsid\":\"%s\",\"apPassword\":\"%s\"},",
-           wifiConfig.ssid, wifiConfig.password, curApSsid, curApPw);
+           e1, e2, e3, e4);
   httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"themeConfig\":{\"isDarkMode\":%s},", themeConfig.isDarkMode ? "true" : "false");
   httpd_resp_sendstr_chunk(req, chunk);
 
-  snprintf(chunk, sizeof(chunk), "\"ntpConfig\":{\"server\":\"%s\"},", ntpConfig.server);
+  jsonEscapeCopy(e1, sizeof(e1), ntpConfig.server);
+  snprintf(chunk, sizeof(chunk), "\"ntpConfig\":{\"server\":\"%s\"},", e1);
   httpd_resp_sendstr_chunk(req, chunk);
 
   snprintf(chunk, sizeof(chunk), "\"autoRebootConfig\":{\"enabled\":%s,\"hour\":%d,\"minute\":%d,\"days\":[%s,%s,%s,%s,%s,%s,%s]},",
@@ -2549,11 +2705,22 @@ esp_err_t handleBackup(httpd_req_t* req) {
            autoRebootConfig.days[6] ? "true" : "false");
   httpd_resp_sendstr_chunk(req, chunk);
 
+  snprintf(chunk, sizeof(chunk),
+           "\"wavemakerConfig\":{\"enabled\":%s,\"startHour\":%u,\"startMinute\":%u,"
+           "\"endHour\":%u,\"endMinute\":%u,\"activationMinutes\":%u,\"intervalMinutes\":%u},",
+           wavemakerConfig.enabled ? "true" : "false",
+           wavemakerConfig.startHour, wavemakerConfig.startMinute,
+           wavemakerConfig.endHour, wavemakerConfig.endMinute,
+           wavemakerConfig.activationMinutes, wavemakerConfig.intervalMinutes);
+  httpd_resp_sendstr_chunk(req, chunk);
+
   httpd_resp_sendstr_chunk(req, "\"allowedIPs\":[");
   if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     for (size_t i = 0; i < allowedIPCount; i++) {
+      jsonEscapeCopy(e1, sizeof(e1), allowedIPs[i].ip);
+      jsonEscapeCopy(e2, sizeof(e2), allowedIPs[i].note);
       snprintf(chunk, sizeof(chunk), "%s{\"ip\":\"%s\",\"note\":\"%s\"}",
-               (i > 0) ? "," : "", allowedIPs[i].ip, allowedIPs[i].note);
+               (i > 0) ? "," : "", e1, e2);
       httpd_resp_sendstr_chunk(req, chunk);
     }
     xSemaphoreGive(configMutex);
@@ -2586,7 +2753,7 @@ esp_err_t handleRestoreCheck(httpd_req_t* req) {
   const char* expected[] = {
     "version", "schedules", "sensorCalibration", "displaySchedule", "emailConfig",
     "dockerConfig", "authConfig", "wifiConfig", "themeConfig", "ntpConfig",
-    "autoRebootConfig", "allowedIPs"
+    "autoRebootConfig", "wavemakerConfig", "allowedIPs"
   };
   int expectedCount = sizeof(expected) / sizeof(expected[0]);
 
@@ -2634,12 +2801,13 @@ esp_err_t handleRestore(httpd_req_t* req) {
       for (JsonObject sched : scheds) {
         if (scheduleCount >= MAX_SCHEDULES) break;
         Schedule s;
-        s.id = sched["id"] | (int)millis();
+        s.id = sched["id"] | (int)scheduleCount;
         s.relayNumber = sched["relayNumber"];
         s.onHour = sched["onHour"];
         s.onMinute = sched["onMinute"];
         s.offHour = sched["offHour"];
         s.offMinute = sched["offMinute"];
+        for (int i = 0; i < 7; i++) s.daysOfWeek[i] = false;
         JsonArray days = sched["daysOfWeek"].as<JsonArray>();
         for (int i = 0; i < 7 && i < (int)days.size(); i++) {
           s.daysOfWeek[i] = days[i];
@@ -2671,16 +2839,17 @@ esp_err_t handleRestore(httpd_req_t* req) {
     displaySchedule.onMinute = doc["displaySchedule"]["onMinute"];
     displaySchedule.offHour = doc["displaySchedule"]["offHour"];
     displaySchedule.offMinute = doc["displaySchedule"]["offMinute"];
-    displaySchedule.overrideMode = doc["displaySchedule"]["overrideMode"];
+    int om = doc["displaySchedule"]["overrideMode"] | 0;
+    displaySchedule.overrideMode = (uint8_t)((om >= 0 && om <= 2) ? om : 0);
     int sm = doc["displaySchedule"].containsKey("sensorDisplayMode") ? doc["displaySchedule"]["sensorDisplayMode"].as<int>() : 0;
     displaySchedule.sensorDisplayMode = (uint8_t)((sm >= 0 && sm <= 3) ? sm : 0);
     int br = doc["displaySchedule"].containsKey("brightness") ? doc["displaySchedule"]["brightness"].as<int>() : 100;
     if (br < 10 || br > 100) br = 100;
     br = ((br + 5) / 10) * 10;
     displaySchedule.brightness = (uint8_t)constrain(br, 10, 100);
-    if (doc["displaySchedule"].containsKey("enabled")) {
-      displaySchedule.enabled = (bool)doc["displaySchedule"]["enabled"];
-    }
+    displaySchedule.enabled = doc["displaySchedule"].containsKey("enabled")
+                                ? (bool)doc["displaySchedule"]["enabled"]
+                                : true;
     saveDisplaySchedule();
   }
 
@@ -2732,11 +2901,29 @@ esp_err_t handleRestore(httpd_req_t* req) {
     autoRebootConfig.enabled = doc["autoRebootConfig"]["enabled"];
     autoRebootConfig.hour = doc["autoRebootConfig"]["hour"];
     autoRebootConfig.minute = doc["autoRebootConfig"]["minute"];
+    for (int i = 0; i < 7; i++) autoRebootConfig.days[i] = false;
     JsonArray arDays = doc["autoRebootConfig"]["days"].as<JsonArray>();
     for (int i = 0; i < 7 && i < (int)arDays.size(); i++) {
       autoRebootConfig.days[i] = arDays[i];
     }
     saveAutoRebootConfig();
+  }
+
+  if (doc.containsKey("wavemakerConfig")) {
+    bool wmEn = doc["wavemakerConfig"]["enabled"] | false;
+    uint8_t sH = (uint8_t)(doc["wavemakerConfig"]["startHour"] | 10);
+    uint8_t sM = (uint8_t)(doc["wavemakerConfig"]["startMinute"] | 0);
+    uint8_t eH = (uint8_t)(doc["wavemakerConfig"]["endHour"] | 22);
+    uint8_t eM = (uint8_t)(doc["wavemakerConfig"]["endMinute"] | 0);
+    uint16_t act = (uint16_t)(doc["wavemakerConfig"]["activationMinutes"] | 5);
+    uint16_t ivl = (uint16_t)(doc["wavemakerConfig"]["intervalMinutes"] | 60);
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (!populateWavemakerConfig(wmEn, sH, sM, eH, eM, act, ivl)) {
+        populateWavemakerConfig(false, 10, 0, 22, 0, 5, 60);
+      }
+      xSemaphoreGive(configMutex);
+      saveWavemakerConfig();
+    }
   }
 
   if (doc.containsKey("allowedIPs")) {
@@ -2872,6 +3059,9 @@ esp_err_t handleAddSchedule(httpd_req_t* req) {
       Schedule newSchedule;
       newSchedule.id = scheduleCount;
       newSchedule.relayNumber = doc["relay"].as<int>();
+      if (newSchedule.relayNumber == 1) {
+        return httpdSend(req, 400, "application/json", "{\"error\":\"WaveMaker scheduling is managed in Device Settings -> Wavemaker Control\"}");
+      }
       const char* onTime = doc["onTime"];
       const char* offTime = doc["offTime"];
 
@@ -2959,6 +3149,9 @@ esp_err_t handleEditSchedule(httpd_req_t* req) {
       Schedule updatedSchedule;
       updatedSchedule.id = id;
       updatedSchedule.relayNumber = doc["relay"].as<int>();
+      if (updatedSchedule.relayNumber == 1) {
+        return httpdSend(req, 400, "application/json", "{\"error\":\"WaveMaker scheduling is managed in Device Settings -> Wavemaker Control\"}");
+      }
       const char* onTime = doc["onTime"];
       const char* offTime = doc["offTime"];
 
@@ -3513,6 +3706,135 @@ esp_err_t handleSaveDisplaySchedule(httpd_req_t* req) {
   applyOledSchedule();
   storeLogEntry("Display schedule updated");
   return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
+}
+
+esp_err_t handleWavemakerPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", wavemakerPage, HTTPD_RESP_USE_STRLEN, true);
+}
+
+esp_err_t handleGetWavemakerConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+
+  bool enabled = false;
+  uint8_t sH = 10, sM = 0, eH = 22, eM = 0;
+  uint16_t act = 5, ivl = 60, count = 0;
+  WavemakerSlot slotsSnap[WAVEMAKER_MAX_SLOTS];
+
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    enabled = wavemakerConfig.enabled;
+    sH = wavemakerConfig.startHour;
+    sM = wavemakerConfig.startMinute;
+    eH = wavemakerConfig.endHour;
+    eM = wavemakerConfig.endMinute;
+    act = wavemakerConfig.activationMinutes;
+    ivl = wavemakerConfig.intervalMinutes;
+    count = (wavemakerConfig.slotCount <= WAVEMAKER_MAX_SLOTS) ? wavemakerConfig.slotCount : 0;
+    for (uint16_t i = 0; i < count; i++) {
+      slotsSnap[i] = wavemakerConfig.slots[i];
+    }
+    xSemaphoreGive(configMutex);
+  } else {
+    return httpdSend(req, 503, "application/json", "{\"error\":\"Config busy\"}");
+  }
+
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+
+  char chunk[192];
+  snprintf(chunk, sizeof(chunk),
+           "{\"enabled\":%s,\"startHour\":%u,\"startMinute\":%u,\"endHour\":%u,\"endMinute\":%u,"
+           "\"activationMinutes\":%u,\"intervalMinutes\":%u,\"slotCount\":%u,\"slots\":[",
+           enabled ? "true" : "false", sH, sM, eH, eM, act, ivl, count);
+  httpd_resp_sendstr_chunk(req, chunk);
+
+  for (uint16_t i = 0; i < count; i++) {
+    uint16_t onMin = slotsSnap[i].onMinuteOfDay % 1440;
+    uint16_t offMin = slotsSnap[i].offMinuteOfDay % 1440;
+    snprintf(chunk, sizeof(chunk), "%s\"%02u:%02u-%02u:%02u\"",
+             (i > 0) ? "," : "",
+             onMin / 60, onMin % 60,
+             offMin / 60, offMin % 60);
+    httpd_resp_sendstr_chunk(req, chunk);
+  }
+
+  httpd_resp_sendstr_chunk(req, "]}");
+  httpd_resp_send_chunk(req, NULL, 0);
+  return ESP_OK;
+}
+
+esp_err_t handleSaveWavemakerConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[512];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Body not received\"}");
+  }
+
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  if (deserializeJson(doc, body)) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
+  }
+
+  if (!doc.containsKey("startHour") || !doc.containsKey("startMinute") ||
+      !doc.containsKey("endHour") || !doc.containsKey("endMinute") ||
+      !doc.containsKey("activationMinutes") || !doc.containsKey("intervalMinutes")) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Missing required fields\"}");
+  }
+
+  bool enabled = doc.containsKey("enabled") ? doc["enabled"].as<bool>() : wavemakerConfig.enabled;
+  int sH = doc["startHour"].as<int>();
+  int sM = doc["startMinute"].as<int>();
+  int eH = doc["endHour"].as<int>();
+  int eM = doc["endMinute"].as<int>();
+  int act = doc["activationMinutes"].as<int>();
+  int ivl = doc["intervalMinutes"].as<int>();
+
+  if (sH < 0 || sH > 23 || sM < 0 || sM > 59 || eH < 0 || eH > 23 || eM < 0 || eM > 59) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Time values out of range\"}");
+  }
+  if (act < 1 || act > 1440 || ivl < 1 || ivl > 1440) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Activation and interval durations must be 1 to 1440 minutes\"}");
+  }
+  if (sH == eH && sM == eM) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Start time and End time cannot be the same\"}");
+  }
+
+  uint32_t needed = countWavemakerCycles((uint8_t)sH, (uint8_t)sM, (uint8_t)eH, (uint8_t)eM, (uint16_t)act, (uint16_t)ivl);
+  if (needed == 0 || needed > WAVEMAKER_MAX_SLOTS) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Too many cycles (max 240 per day). Increase duration/interval or narrow the window.\"}");
+  }
+
+  uint16_t savedCount = 0;
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    populateWavemakerConfig(enabled, (uint8_t)sH, (uint8_t)sM, (uint8_t)eH, (uint8_t)eM, (uint16_t)act, (uint16_t)ivl);
+    savedCount = wavemakerConfig.slotCount;
+    xSemaphoreGive(configMutex);
+  } else {
+    return httpdSend(req, 503, "application/json", "{\"error\":\"Config busy\"}");
+  }
+
+  saveWavemakerConfig();
+
+  bool timeSync = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    timeSync = sysState.validTimeSync;
+    xSemaphoreGive(stateMutex);
+  }
+  if (timeSync) {
+    checkScheduleslaunch();
+  }
+  requestWsBroadcast();
+
+  char msg[96];
+  snprintf(msg, sizeof(msg), "Wavemaker %s (%02d:%02d-%02d:%02d, %dm/%dm, %u cycles)",
+           enabled ? "enabled" : "disabled", sH, sM, eH, eM, act, ivl, savedCount);
+  storeLogEntry(msg);
+
+  char res[96];
+  snprintf(res, sizeof(res), "{\"status\":\"success\",\"slotCount\":%u}", savedCount);
+  return httpdSend(req, 200, "application/json", res);
 }
 
 esp_err_t handleEmailConfigPage(httpd_req_t* req) {
@@ -4379,6 +4701,9 @@ void startMainWebServer() {
       { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
       { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
       { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/wavemaker", HTTP_GET, handleWavemakerPage, NULL },
+      { "/api/wavemaker", HTTP_GET, handleGetWavemakerConfig, NULL },
+      { "/api/wavemaker", HTTP_POST, handleSaveWavemakerConfig, NULL },
       { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
       { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
       { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
@@ -4532,6 +4857,7 @@ void setup() {
   loadWifiConfig();
   loadNtpConfig();
   loadAutoRebootConfig();
+  loadWavemakerConfig();
   loadSchedulesFromEEPROM();
   loadIpAllowlistFromEEPROM();
   loadCalibrationSettings();
@@ -4638,7 +4964,7 @@ void setup() {
   httpd_config_t apiConfig = HTTPD_DEFAULT_CONFIG();
   apiConfig.server_port = 82;
   apiConfig.ctrl_port = 32769;
-  apiConfig.max_uri_handlers = 64;
+  apiConfig.max_uri_handlers = 68;
   apiConfig.max_open_sockets = 6;
   apiConfig.lru_purge_enable = true;
   apiConfig.stack_size = 8192;
@@ -4672,6 +4998,8 @@ void setup() {
       { "/temp-schedule/delete", HTTP_DELETE, handleDeleteTemporarySchedule, NULL },
       { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
       { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
+      { "/api/wavemaker", HTTP_GET, handleGetWavemakerConfig, NULL },
+      { "/api/wavemaker", HTTP_POST, handleSaveWavemakerConfig, NULL },
       { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
       { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
       { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },

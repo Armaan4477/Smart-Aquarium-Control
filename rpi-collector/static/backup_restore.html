@@ -27,7 +27,7 @@
         <div class="card">
             <h3>Download Backup</h3>
             <div class="info-note">
-                Includes all equipment schedules, temporary schedules, display settings, sensor calibration, and network configuration.
+                Includes all ESP32 schedules (main &amp; wavemaker), display settings, sensor control, Wi-Fi/NTP/auto-reboot/email/access settings, and Docker WebUI auth, IP allowlist &amp; collector SMTP configuration.
             </div>
             <button class="button" style="width:100%;" onclick="downloadBackup()">Download Backup JSON</button>
         </div>
@@ -42,8 +42,8 @@
                 <button class="button" style="flex:1; background-color:#607D8B;" onclick="checkBackup()">Validate Backup</button>
                 <button class="button override" style="flex:1;" onclick="restoreBackup()">Restore Backup</button>
             </div>
-            <span class="warning-text">Restoring a backup will overwrite existing settings and automatically reboot the ESP32.</span>
-            <p id="restoreStatus" style="margin-top:12px; color:var(--text-light); text-align:center;"></p>
+            <span class="warning-text">Restoring a backup will overwrite existing ESP32 &amp; Docker settings and automatically reboot the ESP32.</span>
+            <div id="restoreDetails" class="info-note hidden" style="margin-top:14px; text-align:left;"></div>
         </div>
     </div>
     <div id="toast"></div>
@@ -68,6 +68,42 @@
             return JSON.parse(await file.text());
         }
 
+        function renderCheckDetails(res) {
+            const el = document.getElementById('restoreDetails');
+            el.innerHTML = '';
+            const header = document.createElement('div');
+            const b1 = document.createElement('strong');
+            b1.textContent = 'Backup Version: ';
+            const s1 = document.createTextNode((res.backupVersion || 'Unknown') + '  |  ');
+            const b2 = document.createElement('strong');
+            b2.textContent = 'Current Firmware: ';
+            const s2 = document.createTextNode(res.currentVersion || '--');
+            header.append(b1, s1, b2, s2);
+            el.appendChild(header);
+
+            if (res.versionMismatch) {
+                const warn = document.createElement('div');
+                warn.style.color = 'var(--error-color)';
+                warn.style.fontWeight = '600';
+                warn.style.marginTop = '6px';
+                warn.textContent = 'Version mismatch detected between backup and ESP32 firmware.';
+                el.appendChild(warn);
+            }
+            if (Array.isArray(res.missingFields) && res.missingFields.length > 0) {
+                const m = document.createElement('div');
+                m.style.marginTop = '8px';
+                m.textContent = 'Missing sections (will keep current values): ' + res.missingFields.join(', ');
+                el.appendChild(m);
+            }
+            if (Array.isArray(res.ignoredFields) && res.ignoredFields.length > 0) {
+                const ig = document.createElement('div');
+                ig.style.marginTop = '6px';
+                ig.textContent = 'Unknown sections (will be ignored): ' + res.ignoredFields.join(', ');
+                el.appendChild(ig);
+            }
+            el.classList.remove('hidden');
+        }
+
         async function checkBackup() {
             try {
                 const json = await readSelectedJson();
@@ -76,17 +112,36 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(json)
                 });
-                document.getElementById('restoreStatus').textContent = 'Backup valid (version: ' + (res.version || 'OK') + ')';
-                showToast('Backup validated', 'success');
+                renderCheckDetails(res);
+                showToast(res.versionMismatch ? 'Backup checked (version mismatch)' : 'Backup validated', res.versionMismatch ? 'error' : 'success');
             } catch (err) {
                 showToast('Validation failed: ' + err.message, 'error');
             }
         }
 
         async function restoreBackup() {
-            if (!confirm('Restore this backup to the ESP32? The device will reboot.')) return;
             try {
                 const json = await readSelectedJson();
+                const check = await apiJson('/api/esp32/restore/check', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(json)
+                });
+                renderCheckDetails(check);
+
+                let confirmMsg = 'Restore this backup to the ESP32 and Docker Collector? The ESP32 will reboot.';
+                if (check.versionMismatch || (check.missingFields && check.missingFields.length) || (check.ignoredFields && check.ignoredFields.length)) {
+                    confirmMsg = `Backup Version: ${check.backupVersion || 'Unknown'} (Current: ${check.currentVersion || '--'}).`;
+                    if (check.missingFields && check.missingFields.length) {
+                        confirmMsg += `\nMissing (keeps current): ${check.missingFields.join(', ')}.`;
+                    }
+                    if (check.ignoredFields && check.ignoredFields.length) {
+                        confirmMsg += `\nIgnored: ${check.ignoredFields.join(', ')}.`;
+                    }
+                    confirmMsg += '\n\nProceed with restore and reboot ESP32?';
+                }
+                if (!confirm(confirmMsg)) return;
+
                 await apiJson('/api/esp32/restore', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },

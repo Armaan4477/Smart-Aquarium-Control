@@ -24,13 +24,15 @@
         <div class="header-actions">
             <a href="/" class="button">Back to Dashboard</a>
         </div>
+        <div class="info-note">
+            <strong>Note:</strong> WaveMaker scheduling now uses periodic intervals instead of daily main schedules. To change WaveMaker scheduling, go to <a href="/wavemaker">Device Settings &rarr; Wavemaker Control</a>.
+        </div>
         <div class="card">
             <h3 id="formTitle">Add Schedule</h3>
             <div class="form-group">
                 <label for="relaySelect">Select Relay:</label>
                 <select id="relaySelect">
                     <option value="" disabled selected>Select Relay</option>
-                    <option value="1">WaveMaker</option>
                     <option value="2">Light</option>
                     <option value="3">Air Pump</option>
                 </select>
@@ -130,8 +132,13 @@
         function startEdit(idx) {
             const s = allSchedules[idx];
             if (!s) return;
+            const relayVal = s.relay !== undefined ? s.relay : s.relayNumber;
+            if (relayVal == 1) {
+                showToast('WaveMaker schedules are now managed in Device Settings -> Wavemaker Control', 'error');
+                return;
+            }
             editingId = idx;
-            document.getElementById('relaySelect').value = s.relay !== undefined ? s.relay : s.relayNumber;
+            document.getElementById('relaySelect').value = relayVal;
             document.getElementById('onTime').value = String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0');
             document.getElementById('offTime').value = String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0');
             document.querySelectorAll('.dayCb').forEach((cb, i) => { cb.checked = !!(s.daysOfWeek && s.daysOfWeek[i]); });

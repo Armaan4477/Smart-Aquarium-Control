@@ -97,6 +97,11 @@ def page_display_ctrl():
     return app.send_static_file("displayctrl.html")
 
 
+@app.route("/wavemaker")
+def page_wavemaker():
+    return app.send_static_file("wavemaker.html")
+
+
 @app.route("/emailConfig")
 def page_email_config():
     return app.send_static_file("email_config.html")
@@ -329,6 +334,16 @@ def esp32_display_save():
     return _esp32_forward("/display/schedule/save", "POST")
 
 
+@app.get("/api/esp32/wavemaker")
+def esp32_wavemaker_get():
+    return _esp32_forward("/api/wavemaker", "GET")
+
+
+@app.post("/api/esp32/wavemaker/save")
+def esp32_wavemaker_save():
+    return _esp32_forward("/api/wavemaker", "POST")
+
+
 @app.get("/api/esp32/calibration/settings")
 def esp32_cal_get():
     return _esp32_forward("/calibration/settings", "GET")
@@ -404,19 +419,135 @@ def esp32_wifi_status():
     return _esp32_forward("/api/wifi/status", "GET")
 
 
+_DOCKER_BACKUP_KEYS = ("dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
+
+
+def _export_docker_backup_fields() -> dict:
+    """Collect Docker-side persistent settings stored in SQLite for full backups."""
+    prefs = mailer.get_email_preferences()
+    smtp = mailer.get_smtp_config()
+    return {
+        "dockerAuthConfig": {
+            "enabled": db.get_state("docker_auth_enabled", "false") == "true",
+            "username": db.get_state("docker_auth_username", "Admin"),
+            "passwordHash": db.get_state("docker_auth_password_hash", _hash_password("Admin")),
+        },
+        "dockerAllowedIPs": db.get_ip_allowlist(),
+        "dockerEmailConfig": {
+            "email_mode": mailer.get_email_mode(),
+            "include_status_check": prefs["status_checks"],
+            "include_errors": prefs["errors"],
+            "include_offline": prefs["offline"],
+            "email_interval_minutes": mailer.get_status_check_interval(),
+            "smtp_host": smtp["smtp_host"],
+            "smtp_port": smtp["smtp_port"],
+            "smtp_sender": smtp["smtp_sender"],
+            "smtp_password": smtp["smtp_password"],
+            "smtp_recipient": smtp["smtp_recipient"],
+            "smtp_subject": smtp["smtp_subject"],
+        },
+    }
+
+
+def _restore_docker_backup_fields(payload: dict) -> None:
+    """Apply Docker-side SQLite sections present in a backup JSON."""
+    if "dockerAuthConfig" in payload and isinstance(payload["dockerAuthConfig"], dict):
+        cfg = payload["dockerAuthConfig"]
+        db.set_state("docker_auth_enabled", "true" if cfg.get("enabled") else "false")
+        uname = str(cfg.get("username", "")).strip()
+        if uname and len(uname) < 32:
+            db.set_state("docker_auth_username", uname)
+        if cfg.get("passwordHash"):
+            db.set_state("docker_auth_password_hash", str(cfg["passwordHash"]))
+        elif cfg.get("password"):
+            db.set_state("docker_auth_password_hash", _hash_password(str(cfg["password"])))
+
+    if "dockerAllowedIPs" in payload and isinstance(payload["dockerAllowedIPs"], list):
+        db.set_ip_allowlist(payload["dockerAllowedIPs"])
+
+    if "dockerEmailConfig" in payload and isinstance(payload["dockerEmailConfig"], dict):
+        ecfg = payload["dockerEmailConfig"]
+        if any(k in ecfg for k in ("include_status_check", "include_errors", "include_offline")):
+            mailer.set_email_preferences(
+                status_checks=ecfg.get("include_status_check"),
+                errors=ecfg.get("include_errors"),
+                offline=ecfg.get("include_offline"),
+            )
+        elif "email_mode" in ecfg:
+            mailer.set_email_mode(ecfg["email_mode"])
+        if "email_interval_minutes" in ecfg:
+            mailer.set_status_check_interval(ecfg["email_interval_minutes"])
+        mailer.set_smtp_config(
+            smtp_host=ecfg.get("smtp_host"),
+            smtp_port=ecfg.get("smtp_port"),
+            smtp_sender=ecfg.get("smtp_sender"),
+            smtp_recipient=ecfg.get("smtp_recipient"),
+            smtp_subject=ecfg.get("smtp_subject"),
+        )
+        if "smtp_password" in ecfg:
+            db.set_state("smtp_password", str(ecfg.get("smtp_password") or "").strip())
+
+
 @app.get("/api/esp32/backup")
 def esp32_backup():
-    return _esp32_forward("/api/backup", "GET")
+    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/backup"
+    try:
+        resp = requests.get(url, timeout=config.REQUEST_TIMEOUT)
+        resp.encoding = "utf-8"
+        if resp.status_code != 200:
+            return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
+        data = resp.json()
+        data.update(_export_docker_backup_fields())
+        return jsonify(data)
+    except (requests.exceptions.RequestException, ValueError) as e:
+        log.error("ESP32 backup failed: %s", e)
+        return jsonify({"error": "ESP32 unreachable or returned invalid backup JSON"}), 502
 
 
 @app.post("/api/esp32/restore/check")
 def esp32_restore_check():
-    return _esp32_forward("/api/restore/check", "POST")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Failed to parse JSON"}), 400
+    esp_payload = {k: v for k, v in payload.items() if k not in _DOCKER_BACKUP_KEYS}
+    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/restore/check"
+    try:
+        resp = requests.post(url, json=esp_payload, timeout=config.REQUEST_TIMEOUT)
+        resp.encoding = "utf-8"
+        if resp.status_code != 200:
+            return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
+        result = resp.json()
+        missing = list(result.get("missingFields") or [])
+        for dk in _DOCKER_BACKUP_KEYS:
+            if dk not in payload and dk not in missing:
+                missing.append(dk)
+        result["missingFields"] = missing
+        return jsonify(result)
+    except (requests.exceptions.RequestException, ValueError) as e:
+        log.error("ESP32 restore check failed: %s", e)
+        return jsonify({"error": "ESP32 unreachable or timed out"}), 502
 
 
 @app.post("/api/esp32/restore")
 def esp32_restore():
-    return _esp32_forward("/api/restore", "POST")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Failed to parse JSON"}), 400
+    esp_payload = {k: v for k, v in payload.items() if k not in _DOCKER_BACKUP_KEYS}
+    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/restore"
+    try:
+        resp = requests.post(url, json=esp_payload, timeout=config.REQUEST_TIMEOUT)
+        resp.encoding = "utf-8"
+        if resp.status_code != 200:
+            return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
+        _restore_docker_backup_fields(payload)
+        try:
+            return jsonify(resp.json()), resp.status_code
+        except ValueError:
+            return jsonify({"status": "success"}), 200
+    except requests.exceptions.RequestException as e:
+        log.error("ESP32 restore failed: %s", e)
+        return jsonify({"error": "ESP32 unreachable or timed out"}), 502
 
 
 @app.get("/api/esp32/ota_status")

@@ -159,6 +159,18 @@ const char mainSchedules[] PROGMEM = R"html(
             transition: var(--transition);
         }
 
+        .info-note {
+            background-color: rgba(33, 150, 243, 0.1);
+            color: var(--text-color);
+            padding: 12px 15px;
+            border-radius: var(--border-radius);
+            margin-bottom: 18px;
+            font-size: 0.95rem;
+            border-left: 4px solid var(--primary-color);
+        }
+        .info-note a { color: var(--primary-color); font-weight: 600; text-decoration: none; }
+        .info-note a:hover { text-decoration: underline; }
+
         .schedule-form:hover {
             box-shadow: 0 5px 15px rgba(0,0,0,0.15);
         }
@@ -529,12 +541,15 @@ const char mainSchedules[] PROGMEM = R"html(
             <button onclick="goBack()" class="button">Back to Dashboard</button>
         </div>
 
+        <div class="info-note">
+            <strong>Note:</strong> WaveMaker scheduling now uses periodic intervals instead of daily main schedules. To change WaveMaker scheduling, go to <a href="/wavemaker">Device Settings &rarr; Wavemaker Control</a>.
+        </div>
+
         <div class="schedule-form">
             <h3>Add Schedule</h3>
             <label for="relaySelect">Select Relay:</label>
             <select id="relaySelect">
                 <option value="" disabled selected>Select Relay</option>
-                <option value="1">WaveMaker</option>
                 <option value="2">Light</option>
                 <option value="3">Air Pump</option>
             </select>
@@ -685,6 +700,11 @@ const char mainSchedules[] PROGMEM = R"html(
         function editSchedulePrompt(index) {
             const schedule = allSchedules[index];
             if (!schedule) return;
+            const relayVal = schedule.relay !== undefined ? schedule.relay : schedule.relayNumber;
+            if (relayVal == 1) {
+                showToast('WaveMaker schedules are now managed in Device Settings -> Wavemaker Control', 'error');
+                return;
+            }
             
             editingScheduleId = index;
             document.getElementById('relaySelect').value = schedule.relay || schedule.relayNumber;
