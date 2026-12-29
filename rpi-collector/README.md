@@ -13,12 +13,12 @@ This directory contains a self-contained Docker service intended to run on a Ras
 Pre-built `linux/arm64` images (for Raspberry Pi 5 / 64-bit ARM) are published automatically to GitHub Container Registry via [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml).
 
 1. **Copy `docker-compose.yml`**: Place [`docker-compose.yml`](docker-compose.yml) in a folder on your Raspberry Pi (e.g. `~/aquarium-collector/`).
-2. **Configure Environment**: Set any overrides you need (such as `ESP32_IP`) under `environment:` in `docker-compose.yml`.
-3. **Start or Update the Container**:
+2. **Start or Update the Container**:
    ```bash
    # Pull the latest image and start/recreate the container
    docker compose pull && docker compose up -d
    ```
+3. **Configure ESP32 Connection in WebUI**: Open `http://<rpi-ip>:5050` in your browser. If no ESP32 IP or credentials are stored yet, the dashboard prompts for your ESP32 IP address, API port (`82`), username, and password and saves them to SQLite (editable anytime under **Device Settings → Docker Settings**).
 4. **Monitor Service**:
    ```bash
    # Watch live logs to ensure successful polling
@@ -44,11 +44,12 @@ Every setting in [`config.py`](config.py) can be overridden via environment vari
 
 | Key | Default | Notes |
 |---|---|---|
-| `ESP32_IP` | `192.168.29.7` | Static IP of the ESP32 Controller |
-| `ESP32_PORT` | `82` | Dedicated API server port on ESP32 |
-| `ESP32_USER` | `Admin` | HTTP Basic Auth username (default unless changed in ESP32 WebUI) |
-| `ESP32_PASS` | `Admin` | HTTP Basic Auth password (default unless changed in ESP32 WebUI) |
-| `POLL_STATUS_INTERVAL` | `60` | Seconds between temperature + relay status polls |
+| `ESP32_IP` | `""` (empty) | Optional env fallback; primary value configured in WebUI and stored in SQLite |
+| `ESP32_PORT` | `82` | Dedicated API server port on ESP32 (editable in WebUI & stored in SQLite) |
+| `ESP32_USER` | `""` (empty) | Optional env fallback; ESP32 HTTP Basic Auth username stored in SQLite |
+| `ESP32_PASS` | `""` (empty) | Optional env fallback; ESP32 HTTP Basic Auth password stored in SQLite |
+| `POLL_LIVE_STATE_INTERVAL` | `5` | Seconds between in-memory live UI state cache refreshes (no DB write) |
+| `POLL_STATUS_INTERVAL` | `60` | Seconds between temperature + relay status polls (DB save) |
 | `POLL_LOGS_INTERVAL` | `60` | Seconds between retrieving system logs |
 | `POLL_ERROR_INTERVAL` | `30` | Seconds between error checks & email alerts |
 | `PING_INTERVAL` | `30` | Seconds between health check pings (ESP32 3× = 90s Port 80 fallback) |
@@ -62,12 +63,12 @@ Every setting in [`config.py`](config.py) can be overridden via environment vari
 | `DEFAULT_SMTP_PORT` | `465` | First-boot SMTP server port (overridden by DB after first save) |
 | `DEFAULT_SMTP_SUBJECT` | `Aquarium Control Logs` | First-boot email subject line (overridden by DB after first save) |
 
-**Note**: SMTP credentials (sender, password, recipient) have no meaningful defaults in `config.py` and must be configured via the Web Dashboard. All email and SMTP settings persist across container rebuilds in the SQLite database (`collector_state` table); `config.py` values are only used as a fallback on the very first boot before anything has been saved to the DB.
+**Note**: ESP32 connection settings (`ESP32_IP`, `ESP32_PORT`, `ESP32_USER`, `ESP32_PASS`), email/SMTP credentials, and Docker WebUI auth/allowlists persist across container rebuilds in the SQLite database (`collector_state` table); `config.py` / environment values are only used as a fallback when nothing has been saved to the DB.
 
 **Note**: If you change environment variables in `docker-compose.yml`, recreate the container with `docker compose up -d` (no rebuild needed). If you are building locally and edit `config.py` directly, rebuild the image first (`docker build -t ghcr.io/armaan4477/aquarium-collector:latest . && docker compose up -d`).
 
 > [!NOTE]
-> Email and SMTP settings saved via the Web Dashboard are stored in the SQLite database and take immediate effect. Only the `ESP32_*`, polling intervals, `API_PORT`, `DB_PATH`, `REQUEST_TIMEOUT`, and `RETENTION_DAYS` values require recreating the container (or rebuilding when edited directly in `config.py`).
+> ESP32 connection settings and email/SMTP settings saved via the Web Dashboard are stored in the SQLite database and take immediate effect. Only the polling intervals, `API_PORT`, `DB_PATH`, `REQUEST_TIMEOUT`, and `RETENTION_DAYS` values require recreating the container (or rebuilding when edited directly in `config.py`).
 
 ---
 
@@ -191,7 +192,10 @@ The collector exposes a local API for data visualization and querying. All endpo
 |---|---|---|
 | `GET` | `/health` | Poll times, DB row counts, local ESP32 uptime state, configuration state |
 | `POST` | `/api/force_refresh` | Manually force a fresh poll of status and logs from ESP32 |
-| `GET` | `/api/config` | Frontend configuration (ESP32 IP and port 82) |
+| `GET` | `/api/live_status` | Cached ESP32 live status snapshot refreshed by `collector.py` every 5s (zero ESP32 hit) |
+| `GET` | `/api/temp_schedules/cached` | Cached ESP32 temporary schedules refreshed when `temp_schedule_version` changes (zero ESP32 hit) |
+| `GET` / `POST` | `/api/esp32_connection` | Read or save SQLite-backed ESP32 IP, port, username, and password (never exposes password) |
+| `GET` | `/api/config` | Frontend configuration (ESP32 IP, port 82, and `esp32_configured` flag) |
 | `GET` / `POST` | `/api/authConfig` | Docker-local HTTP Basic Auth settings (stored in SQLite) |
 | `GET` / `POST` | `/api/ipAllowlist` | Docker-local IP allowlist (auto-saved in SQLite) |
 | `GET` | `/api/email_config` | Returns current email notification mode (`all`, `alerts_only`, `custom`, `off`), categories, and recipient |
@@ -201,6 +205,7 @@ The collector exposes a local API for data visualization and querying. All endpo
 | `POST`| `/api/maintenance` | Update maintenance mode (start or stop) |
 | `POST` | `/api/esp32/webui` | Temporarily enable/disable the ESP32's Port 80 WebUI (`5m`, `10m`, `30m`, `1H`, `Never`) |
 | `GET` / `POST` | `/api/esp32/wavemaker`, `/api/esp32/wavemaker/save` | Read or save precomputed ESP32 Wavemaker periodic interval settings |
+| `GET` / `POST` | `/api/esp32/feeding/config` | Read or save ESP32 Feeding Mode duration (`1–30` minutes) |
 | `GET` | `/api/esp32/backup` | Download `aquarium_complete_backup.json` (all ESP32 configs + Docker auth, allowlist & email settings) |
 | `POST` | `/api/esp32/restore/check`, `/api/esp32/restore` | Validate or restore a complete or ESP32-only backup (ESP32-only uploads reset Docker sections to blank/defaults) |
 | `POST` | `/api/esp32/ota_cancel` | Cancel a pending scheduled OTA firmware update (midnight or no-schedule-active) on the ESP32 |
@@ -213,7 +218,7 @@ The collector exposes a local API for data visualization and querying. All endpo
 ## ESP32 Integration & Multi-Page WebUI
 
 The data collector communicates exclusively with the ESP32's dedicated **port 82** HTTP API (`apiHttpServer`)—never relying on HTML proxying or external cloud CDNs:
-- **Background Collector (`collector.py`):** Polls `/api/ping` every **30 seconds** (matching the ESP32's 3× missed-ping / 90s Port 80 fallback window), `/api/status` and `/api/logs` every 60 seconds, and `/api/status` for error/email checks every 30 seconds. Uptime is calculated locally in Docker and ticked in real time on the dashboard.
-- **Multi-Page Offline WebUI (`static/`):** Mirrors the ESP32 WebUI's Material-style layout, dark/light theme (with AMOLED pure-black mobile dark mode), yellow unsaved-change indicators (`initDirtyTracker`), auto-hiding single-sensor card layout, live header RTC clock, streaming OTA upload progress (**Update Now**, **Update When No Schedule Active**, **Schedule for Midnight**, Local `.bin` and Online GHCR updates) + pending update cancel, and complete page hierarchy (`/`, `/tempschedules`, `/mainSchedules`, `/devicesettings`, `/logs`, plus all 11 Device Settings sub-pages including `/wavemaker`), fetching ESP32 data strictly **on demand** without continuous browser polling.
-- **Complete System Backup & Restore (`/backuprestore`):** Exporting from Docker produces `aquarium_complete_backup.json` (all ESP32 EEPROM configs plus `dockerAuthConfig`, `dockerAllowedIPs`, and `dockerEmailConfig` from SQLite). Uploading an ESP32-only `aquarium_backup.json` restores all ESP32 sections and resets Docker auth, IP allowlist, and SMTP settings to blank/defaults.
+- **Background Collector (`collector.py`):** Polls `/api/ping` every **30 seconds** (matching the ESP32's 3× missed-ping / 90s Port 80 fallback window), `/api/status` every **5 seconds** (`POLL_LIVE_STATE_INTERVAL`) for the in-memory live UI cache (and immediately refreshes logs or cached temporary schedules when `last_log_id` or `temp_schedule_version` changes), `/api/status` + `/api/logs` every 60 seconds for SQLite history, and error/email checks every 30 seconds. Uptime is calculated locally in Docker and ticked in real time on the dashboard.
+- **Multi-Page Offline WebUI (`static/`):** Mirrors the ESP32 WebUI's Material-style layout, dark/light theme (with AMOLED pure-black mobile dark mode), yellow unsaved-change indicators (`initDirtyTracker`), auto-hiding single-sensor card layout, live header RTC clock, streaming OTA upload progress (**Update Now**, **Update When No Schedule Active**, **Schedule for Midnight**, Local `.bin` and Online GHCR updates) + pending update cancel, and complete page hierarchy (`/`, `/tempschedules`, merged `/mainSchedules` with collapsible Light/Air Pump & Wavemaker Settings sub-sections and unified schedule list, `/devicesettings`, `/logs`, and Device Settings sub-pages including `/feedingctrl`), plus a first-run ESP32 connection prompt on `/` and ESP32 connection management in `/dockerConfig`. Live-state pages (`index.html`, `displayctrl.html`, `tempcontrol.html`, `logs.html`, `tempschedules.html`, `docker_config.html`, `ota.html`, `feedingctrl.html`, `ntp_settings.html`) auto-update exclusively from Docker-local cached endpoints without continuous browser-to-ESP32 polling.
+- **Complete System Backup & Restore (`/backuprestore`):** Exporting from Docker produces `aquarium_complete_backup.json` (all ESP32 EEPROM configs plus `dockerAuthConfig`, `dockerAllowedIPs`, `dockerEmailConfig`, and `dockerEsp32Connection` from SQLite). Uploading an ESP32-only `aquarium_backup.json` restores all ESP32 sections, resets Docker auth, IP allowlist, and SMTP settings to blank/defaults, and preserves the existing ESP32 connection link unless `dockerEsp32Connection` is provided.
 - **Docker-Local Auth & IP Allowlist:** Managed via `/authconfig` and stored in SQLite (`collector_state` + `ip_allowlist`), independent of the ESP32's port 80 auth settings.
