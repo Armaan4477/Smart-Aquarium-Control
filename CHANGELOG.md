@@ -6,7 +6,28 @@ This document outlines the major version rewrites, feature additions and histori
 
 ## v21.x (Dec 2026)
 
-### v21.3.0 (27 Dec 2026) *(Current)*
+### v21.3.1 (29 Dec 2026) *(Current)*
+- **Configurable Feeding Mode & Feeding Control (`automation/`, `rpi-collector/`)**:
+  - Replaced the fixed 5-minute Feeding Mode lock with a persistent `FeedingConfig` EEPROM struct (`FEEDING_CONFIG_ADDR`, `1–30` minutes, default `5`) in `automation/automation.ino`, and exposed `GET`/`POST /api/feeding/config` on ESP32 ports 80 & 82 plus `/api/esp32/feeding/config` in `rpi-collector/api.py`.
+  - Added the **Feeding Control** page (`automation/page_feeding_ctrl.h` & `rpi-collector/static/feedingctrl.html`) under **Device Settings → Hardware Setup** featuring a 4-stop preset slider (`5m`, `10m`, `15m`, `30m`), clickable preset ticks, and a synchronized numeric textbox (`1–30` minutes max) with yellow unsaved-change indicators.
+  - Updated both dashboards (`automation/page_main.h`, `rpi-collector/static/index.html`, `rpi-collector/static/app.js`) and ESP32 WebSocket / `/relay/status` / `/api/status` payloads to display the configured `Feeding Mode (Xm)` duration, live countdown timer, and paused `WaveMaker`/`Air Pump` button states.
+- **Merged Main Schedules & Wavemaker Settings (`automation/`, `rpi-collector/`)**:
+  - Merged Wavemaker periodic interval configuration into **Main Schedules** (`automation/page_main_schedules.h` & `rpi-collector/static/main_schedules.html`) using two collapsible hidden-menu sub-sections (**Light & Air Pump Schedule** and **Wavemaker Settings**) above a unified **Configured Schedules** list with `All`, `Light & Air Pump`, and `WaveMaker` filter pills.
+  - Rendered generated **WaveMaker (`Interval`)** slots directly in the main schedule list without Activate/Deactivate/Edit/Delete buttons, displaying an **Adjust in Wavemaker Settings** action that expands and scrolls to the Wavemaker Settings sub-section.
+  - Removed the standalone `/wavemaker` page (`page_wavemaker.h`, `wavemaker.html`), `/wavemaker` route redirects, and the **Wavemaker Control** entry from Device Settings.
+- **Backup & Restore Updates (`automation/`, `rpi-collector/`)**:
+  - Added mutex-protected export, `is<JsonObject>()` validation, and EEPROM restore for `feedingConfig` alongside `wavemakerConfig` in `automation/automation.ino` (`expected[]` and `dockerOnlyKeys[]` updated in `handleRestoreCheck()`).
+  - Included `dockerEsp32Connection` (ESP32 IP, port, username, password) in Docker's complete backup export/restore (`_export_docker_backup_fields()` / `_restore_docker_backup_fields()` in `rpi-collector/api.py`, preserving the existing connection link when omitted) and added `dockerEsp32Connection` stripping in `automation/page_backup_restore.h`.
+  - Updated `automation/page_backup_restore.h` and `rpi-collector/static/backup_restore.html` with friendly section labels (`feedingConfig (Feeding Control)`, `wavemakerConfig (Wavemaker Settings)`, `dockerEsp32Connection (Docker ESP32 Connection)`, etc.) and a **Backup Compatibility Notice** modal when restoring backups with missing or ignored fields even on matching firmware versions.
+- **Docker Live-State Auto-Updates (`automation/`, `rpi-collector/`)**:
+  - Extended ESP32 `/api/status` with `internal_raw`, `external_raw`, `internal_offset`, `external_offset`, `display_on`, `display_override_mode`, `display_sensor_mode`, `display_brightness`, `temp_schedule_version`, `ota_pending_mode`, and `last_log_id`.
+  - Added `POLL_LIVE_STATE_INTERVAL = 5`s in `rpi-collector/config.py`, `_poll_live_state()` + automatic log/temp-schedule cache refreshes in `rpi-collector/collector.py`, and Docker-local cached endpoints (`GET /api/live_status`, `GET /api/temp_schedules/cached`) in `rpi-collector/api.py`.
+  - Added shared visibility-aware local polling (`startLocalLivePoll`, `startLocalResourcePoll`) in `rpi-collector/static/theme.js` and wired automatic live-state updates across `app.js`, `displayctrl.html`, `tempcontrol.html`, `logs.html`, `tempschedules.html`, `docker_config.html`, `ota.html`, `feedingctrl.html`, and `ntp_settings.html` with zero continuous browser-to-ESP32 polling.
+- **SQLite-Backed Docker ESP32 Connection Setup (`rpi-collector/`)**:
+  - Removed hardcoded `ESP32_IP`, `ESP32_USER`, and `ESP32_PASS` defaults from `rpi-collector/config.py` and `rpi-collector/docker-compose.yml` (keeping env vars as optional fallbacks).
+  - Added `get_esp32_connection_config()` / `set_esp32_connection_config()` in `rpi-collector/db.py`, `GET`/`POST /api/esp32_connection` in `rpi-collector/api.py`, dynamic URL/HTTP Basic Auth resolution across `collector.py` and `api.py`, a first-run **Connect to ESP32 Controller** modal on `index.html`, and an **ESP32 Connection Settings** editor card in `docker_config.html`.
+
+### v21.3.0 (27 Dec 2026)
 - **Idle / No-Schedule-Active OTA Updates (`automation/`, `rpi-collector/`)**:
   - Replaced `bool pendingScheduledUpdate` with `OtaScheduleMode` (`OTA_SCHED_NONE`, `OTA_SCHED_MIDNIGHT`, `OTA_SCHED_IDLE`) in `automation/automation.ino`, and added `hasActiveEquipmentSchedule()` to block deferred idle reboots while any Main Schedule (including overnight wrap), Wavemaker ON cycle slot, enabled Temporary Schedule, or Feeding Mode is active (ignoring the OLED Display Schedule and physical override switches).
   - Updated `handleOtaUpload()` (`/update?schedule=idle`), `handleOtaStatus()` (`pendingMode`, `scheduleActive`), `handleCancelScheduledOta()`, and the 1-second loop in `automation/automation.ino` to either apply immediately (`OK_REBOOT`) when idle or automatically trigger the firmware switch once all equipment schedules and Feeding Mode finish.
