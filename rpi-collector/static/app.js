@@ -1,12 +1,19 @@
 let tempChart = null;
 let relayStates = { 1: false, 2: false, 3: false };
+let overrideStates = { 1: false, 2: false, 3: false };
+let feedingModeActive = false;
+let feedingDurationMinutes = 5;
+let _feedingEndAtMs = null;
+let _feedingTimer = null;
 let _dayBoundaries = [];
 let _showDayLines = false;
 let _lastActiveErrors = 0;
 let _lastAckErrors = 0;
-let _errorPollTimer = null;
 let _intEnabled = true;
 let _extEnabled = true;
+let _lastLogIdSeen = null;
+let _chartRefreshTimer = null;
+let _espConfigured = true;
 
 function renderErrors(activeErrors, ackErrors) {
     _lastActiveErrors = activeErrors || 0;
@@ -80,31 +87,20 @@ function renderErrors(activeErrors, ackErrors) {
     sec.classList.remove('hidden');
 }
 
-async function pollLocalErrorStatus() {
-    if (document.hidden) return;
-    try {
-        const d = await apiJson('/api/errors/status');
-        const nextAct = d.active_errors || 0;
-        const nextAck = d.acknowledged_errors || 0;
-        if (nextAct !== _lastActiveErrors || nextAck !== _lastAckErrors) {
-            renderErrors(nextAct, nextAck);
-            // Refresh live temperatures if sensor error state changed
-            if ((nextAct & 12) !== (_lastActiveErrors & 12)) {
-                loadLiveStatus();
-            }
+function startChartAutoRefresh() {
+    if (_chartRefreshTimer || document.hidden) return;
+    _chartRefreshTimer = setInterval(() => {
+        if (!document.hidden) {
+            loadHealthSummary();
+            loadChart();
         }
-    } catch (e) {}
+    }, 60000);
 }
 
-function startLocalErrorPoll() {
-    if (_errorPollTimer || document.hidden) return;
-    _errorPollTimer = setInterval(pollLocalErrorStatus, 10000);
-}
-
-function stopLocalErrorPoll() {
-    if (_errorPollTimer) {
-        clearInterval(_errorPollTimer);
-        _errorPollTimer = null;
+function stopChartAutoRefresh() {
+    if (_chartRefreshTimer) {
+        clearInterval(_chartRefreshTimer);
+        _chartRefreshTimer = null;
     }
 }
 
@@ -148,67 +144,174 @@ Chart.register({
     }
 });
 
+function showEspSetupModal(prefill) {
+    const modal = document.getElementById('espSetupModal');
+    if (!modal) return;
+    if (prefill) {
+        if (prefill.ip && !document.getElementById('setupEspIp').value) {
+            document.getElementById('setupEspIp').value = prefill.ip;
+        }
+        if (prefill.port) {
+            document.getElementById('setupEspPort').value = prefill.port;
+        }
+        if (prefill.username && !document.getElementById('setupEspUser').value) {
+            document.getElementById('setupEspUser').value = prefill.username;
+        }
+    }
+    modal.classList.remove('hidden');
+}
+
+function hideEspSetupModal() {
+    const modal = document.getElementById('espSetupModal');
+    if (modal) modal.classList.add('hidden');
+}
+
+async function submitEspSetup() {
+    const ip = document.getElementById('setupEspIp').value.trim();
+    const port = parseInt(document.getElementById('setupEspPort').value || '82', 10);
+    const username = document.getElementById('setupEspUser').value.trim();
+    const password = document.getElementById('setupEspPass').value;
+    if (!ip || !username || !password) {
+        showToast('Please enter ESP32 IP, username, and password', 'error');
+        return;
+    }
+    const btn = document.getElementById('setupSaveBtn');
+    btn.disabled = true;
+    btn.textContent = 'Connecting...';
+    try {
+        const res = await apiJson('/api/esp32_connection', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ip, port, username, password })
+        });
+        _espConfigured = true;
+        document.getElementById('setupEspPass').value = '';
+        hideEspSetupModal();
+        showToast(res.reachable ? 'ESP32 connected and saved' : 'Saved! Waiting for ESP32 to respond...', res.reachable ? 'success' : 'error');
+        await loadDashboard();
+    } catch (err) {
+        showToast('Failed to save connection: ' + err.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save & Connect';
+    }
+}
+
 async function loadDashboard() {
+    try {
+        const conn = await apiJson('/api/esp32_connection');
+        _espConfigured = !!conn.configured;
+        if (!_espConfigured) {
+            const dot = document.getElementById('conn-dot');
+            const txt = document.getElementById('conn-text');
+            if (dot) dot.className = 'dot offline';
+            if (txt) txt.textContent = 'Setup Required';
+            showEspSetupModal(conn);
+            await Promise.all([loadHealthSummary(), loadChart()]);
+            return;
+        }
+        hideEspSetupModal();
+    } catch (e) {}
     await Promise.all([loadLiveStatus(), loadHealthSummary(), loadChart()]);
 }
 
+function applyLiveStatus(d, isFromCache) {
+    const dot = document.getElementById('conn-dot');
+    const txt = document.getElementById('conn-text');
+    if (d && d.esp32_configured === false) {
+        _espConfigured = false;
+        dot.className = 'dot offline';
+        txt.textContent = 'Setup Required';
+        showEspSetupModal();
+        return;
+    }
+    if (!d || (isFromCache && !d.esp32_reachable && d.is_offline)) {
+        dot.className = 'dot offline';
+        txt.textContent = 'ESP32 Offline';
+        return;
+    }
+    if (isFromCache && d.esp32_reachable === false) {
+        dot.className = 'dot offline';
+        txt.textContent = 'ESP32 Offline';
+    } else {
+        dot.className = 'dot online';
+        txt.textContent = 'ESP32 Connected';
+    }
+
+    const gridEl = document.querySelector('.temperature-grid');
+    const wCard = document.querySelector('.temperature-item.internal');
+    const aCard = document.querySelector('.temperature-item.external');
+    const wEl = document.getElementById('val-water');
+    const aEl = document.getElementById('val-ambient');
+    _intEnabled = d.internal_enabled !== undefined ? !!d.internal_enabled : true;
+    _extEnabled = d.external_enabled !== undefined ? !!d.external_enabled : true;
+    const hideDisabled = (_intEnabled !== _extEnabled);
+    if (gridEl) gridEl.classList.toggle('single-sensor', hideDisabled);
+    if (wCard) wCard.style.display = (hideDisabled && !_intEnabled) ? 'none' : '';
+    if (aCard) aCard.style.display = (hideDisabled && !_extEnabled) ? 'none' : '';
+    if (d.internal_c !== undefined) {
+        wEl.textContent = _intEnabled ? (Number(d.internal_c).toFixed(1) + ' °C') : 'Disabled';
+    }
+    wEl.classList.toggle('disabled', !_intEnabled);
+    if (d.external_c !== undefined) {
+        aEl.textContent = _extEnabled ? (Number(d.external_c).toFixed(1) + ' °C') : 'Disabled';
+    }
+    aEl.classList.toggle('disabled', !_extEnabled);
+    if (d.timestamp && window.syncHeaderEspClock) window.syncHeaderEspClock(d.timestamp);
+    document.getElementById('val-heap').textContent =
+        d.free_heap ? Math.round(d.free_heap / 1024) + ' KB' : '--';
+
+    const tsBadge = document.getElementById('badge-timesync');
+    tsBadge.textContent = d.time_synced ? 'Synced' : 'Unsynced';
+    tsBadge.className = 'badge ' + (d.time_synced ? 'badge-ok' : 'badge-warn');
+
+    const wBadge = document.getElementById('badge-webui');
+    if (d.webui_active) {
+        wBadge.textContent = d.webui_manual && d.webui_remaining_sec > 0
+            ? 'Active (' + Math.ceil(d.webui_remaining_sec / 60) + 'm)'
+            : 'Active';
+        wBadge.className = 'badge badge-warn';
+    } else {
+        wBadge.textContent = 'Stopped (RAM Saved)';
+        wBadge.className = 'badge badge-ok';
+    }
+
+    [1, 2, 3].forEach(n => {
+        relayStates[n] = !!d['relay' + n];
+        overrideStates[n] = (n === 1 || n === 3) ? !!d.override1 : !!d.override2;
+    });
+
+    if (d.feeding_duration_minutes !== undefined) {
+        feedingDurationMinutes = Math.max(1, Math.min(30, parseInt(d.feeding_duration_minutes, 10) || 5));
+    }
+    feedingModeActive = !!d.feeding_mode_active;
+    if (feedingModeActive) {
+        const remSec = Math.max(0, parseInt(d.feeding_mode_remaining_sec || 0, 10) || 0);
+        _startFeedingTick(remSec);
+    } else {
+        _stopFeedingTick();
+        _feedingEndAtMs = null;
+        updateFeedingButtonUI(0);
+    }
+    updateRelayButtonsUI();
+
+    renderErrors(d.active_errors || 0, d.acknowledged_errors || 0);
+
+    if (d.last_log_id !== undefined) {
+        if (_lastLogIdSeen !== null && d.last_log_id !== _lastLogIdSeen) {
+            loadHealthSummary();
+        }
+        _lastLogIdSeen = d.last_log_id;
+    }
+}
+
 async function loadLiveStatus() {
+    if (!_espConfigured) return;
     const dot = document.getElementById('conn-dot');
     const txt = document.getElementById('conn-text');
     try {
         const d = await apiJson('/api/esp32/status');
-        dot.className = 'dot online';
-        txt.textContent = 'ESP32 Connected';
-
-        const gridEl = document.querySelector('.temperature-grid');
-        const wCard = document.querySelector('.temperature-item.internal');
-        const aCard = document.querySelector('.temperature-item.external');
-        const wEl = document.getElementById('val-water');
-        const aEl = document.getElementById('val-ambient');
-        _intEnabled = d.internal_enabled !== undefined ? !!d.internal_enabled : true;
-        _extEnabled = d.external_enabled !== undefined ? !!d.external_enabled : true;
-        const hideDisabled = (_intEnabled !== _extEnabled);
-        if (gridEl) gridEl.classList.toggle('single-sensor', hideDisabled);
-        if (wCard) wCard.style.display = (hideDisabled && !_intEnabled) ? 'none' : '';
-        if (aCard) aCard.style.display = (hideDisabled && !_extEnabled) ? 'none' : '';
-        wEl.textContent = _intEnabled ? (Number(d.internal_c).toFixed(1) + ' °C') : 'Disabled';
-        wEl.classList.toggle('disabled', !_intEnabled);
-        aEl.textContent = _extEnabled ? (Number(d.external_c).toFixed(1) + ' °C') : 'Disabled';
-        aEl.classList.toggle('disabled', !_extEnabled);
-        if (window.syncHeaderEspClock) window.syncHeaderEspClock(d.timestamp);
-        document.getElementById('val-heap').textContent =
-            d.free_heap ? Math.round(d.free_heap / 1024) + ' KB' : '--';
-
-        const tsBadge = document.getElementById('badge-timesync');
-        tsBadge.textContent = d.time_synced ? 'Synced' : 'Unsynced';
-        tsBadge.className = 'badge ' + (d.time_synced ? 'badge-ok' : 'badge-warn');
-
-        const wBadge = document.getElementById('badge-webui');
-        if (d.webui_active) {
-            wBadge.textContent = d.webui_manual && d.webui_remaining_sec > 0
-                ? 'Active (' + Math.ceil(d.webui_remaining_sec / 60) + 'm)'
-                : 'Active';
-            wBadge.className = 'badge badge-warn';
-        } else {
-            wBadge.textContent = 'Stopped (RAM Saved)';
-            wBadge.className = 'badge badge-ok';
-        }
-
-        const relayLabels = { 1: 'WaveMaker', 2: 'Light', 3: 'Air Pump' };
-        [1, 2, 3].forEach(n => {
-            const on = !!d['relay' + n];
-            const ovr = (n === 1 || n === 3) ? !!d.override1 : !!d.override2;
-            relayStates[n] = on;
-            const btn = document.getElementById('relay-btn-' + n);
-            btn.textContent = relayLabels[n] + (ovr ? ' (OVR)' : '');
-            if (ovr) {
-                btn.className = 'button override';
-            } else {
-                btn.className = 'button ' + (on ? 'on' : 'off');
-            }
-        });
-
-        renderErrors(d.active_errors || 0, d.acknowledged_errors || 0);
+        applyLiveStatus(d, false);
     } catch (err) {
         dot.className = 'dot offline';
         txt.textContent = 'ESP32 Offline';
@@ -257,23 +360,91 @@ function _stopUptimeTick() {
     }
 }
 
+function updateRelayButtonsUI() {
+    const relayLabels = { 1: 'WaveMaker', 2: 'Light', 3: 'Air Pump' };
+    [1, 2, 3].forEach(n => {
+        const on = !!relayStates[n];
+        const ovr = !!overrideStates[n];
+        const btn = document.getElementById('relay-btn-' + n);
+        if (!btn) return;
+        if (ovr) {
+            btn.textContent = relayLabels[n] + ' (OVR)';
+            btn.className = 'button override';
+        } else if (on && feedingModeActive && (n === 1 || n === 3)) {
+            btn.textContent = relayLabels[n] + ' (Paused)';
+            btn.className = 'button paused';
+        } else {
+            btn.textContent = relayLabels[n];
+            btn.className = 'button ' + (on ? 'on' : 'off');
+        }
+    });
+}
+
+function updateFeedingButtonUI(remSec) {
+    const btn = document.getElementById('btn-feeding');
+    if (!btn) return;
+    if (feedingModeActive) {
+        const sec = Math.max(0, Math.floor(remSec || 0));
+        btn.className = 'button paused';
+        btn.textContent = 'Feeding Mode (' + Math.floor(sec / 60) + 'm ' + (sec % 60) + 's)';
+    } else {
+        btn.className = 'button special-button';
+        btn.textContent = 'Feeding Mode (' + feedingDurationMinutes + 'm)';
+    }
+}
+
+function _tickFeeding() {
+    if (document.hidden || !feedingModeActive || _feedingEndAtMs === null) return;
+    const remSec = Math.max(0, Math.ceil((_feedingEndAtMs - Date.now()) / 1000));
+    if (remSec <= 0) {
+        feedingModeActive = false;
+        _feedingEndAtMs = null;
+        _stopFeedingTick();
+        updateFeedingButtonUI(0);
+        updateRelayButtonsUI();
+        return;
+    }
+    updateFeedingButtonUI(remSec);
+}
+
+function _startFeedingTick(remSec) {
+    _feedingEndAtMs = Date.now() + Math.max(0, remSec) * 1000;
+    updateFeedingButtonUI(remSec);
+    if (!_feedingTimer && !document.hidden) {
+        _feedingTimer = setInterval(_tickFeeding, 1000);
+    }
+}
+
+function _stopFeedingTick() {
+    if (_feedingTimer) {
+        clearInterval(_feedingTimer);
+        _feedingTimer = null;
+    }
+}
+
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         _stopUptimeTick();
-        stopLocalErrorPoll();
+        _stopFeedingTick();
+        stopChartAutoRefresh();
     } else {
         if (_uptimeBaseSec !== null) {
             _tickUptime();
             if (!_uptimeTimer) _uptimeTimer = setInterval(_tickUptime, 1000);
         }
-        pollLocalErrorStatus();
-        startLocalErrorPoll();
+        if (feedingModeActive && _feedingEndAtMs !== null) {
+            _tickFeeding();
+            if (!_feedingTimer && feedingModeActive) _feedingTimer = setInterval(_tickFeeding, 1000);
+        }
+        loadHealthSummary();
+        startChartAutoRefresh();
     }
 });
 
 window.addEventListener('pagehide', () => {
     _stopUptimeTick();
-    stopLocalErrorPoll();
+    _stopFeedingTick();
+    stopChartAutoRefresh();
 });
 
 async function loadHealthSummary() {
@@ -347,8 +518,6 @@ async function toggleFeeding() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action: isStarting ? 'start' : 'stop' })
         });
-        btn.textContent = isStarting ? 'Feeding Mode Active (Stop)' : 'Feeding Mode (5m)';
-        btn.className = 'button ' + (isStarting ? 'paused' : 'special-button');
         await loadLiveStatus();
         showToast(isStarting ? 'Feeding mode started' : 'Feeding mode stopped', 'success');
     } catch (err) {
@@ -527,5 +696,6 @@ async function loadChart() {
 
 document.addEventListener('DOMContentLoaded', () => {
     loadDashboard();
-    startLocalErrorPoll();
+    startLocalLivePoll((d) => applyLiveStatus(d, true), 5000);
+    startChartAutoRefresh();
 });

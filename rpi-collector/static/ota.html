@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Firmware Update (OTA) - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
     <style>
         .progress-container {
@@ -417,7 +417,22 @@
             }
         }
 
-        document.addEventListener('DOMContentLoaded', loadOtaStatus);
+        let _lastOtaPendingMode = null;
+
+        document.addEventListener('DOMContentLoaded', () => {
+            loadOtaStatus();
+            startLocalLivePoll((d) => {
+                if (!d || d.esp32_reachable === false || d.ota_pending_mode === undefined || otaInProgress) return;
+                const m = Number(d.ota_pending_mode) || 0;
+                const pendingUpdate = m !== 0;
+                const pendingMode = m === 2 ? 'idle' : (m === 1 ? 'midnight' : 'none');
+                updatePendingBanner({ pendingUpdate, pendingMode });
+                if (_lastOtaPendingMode !== null && _lastOtaPendingMode !== 0 && m === 0) {
+                    loadOtaStatus();
+                }
+                _lastOtaPendingMode = m;
+            }, 5000);
+        });
     </script>
 </body>
 </html>

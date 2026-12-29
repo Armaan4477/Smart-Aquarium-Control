@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <script src="/static/vendor/chart.js"></script>
     <script src="/static/vendor/moment.min.js"></script>
     <script src="/static/vendor/chartjs-adapter-moment.min.js"></script>
@@ -130,7 +130,35 @@
         </div>
     </div>
 
+    <div id="espSetupModal" class="hidden" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); display:flex; align-items:center; justify-content:center; z-index:9000; padding:16px;">
+        <div class="card" style="width:100%; max-width:440px; margin:0; box-shadow:0 10px 30px rgba(0,0,0,0.35);">
+            <h3>Connect to ESP32 Controller</h3>
+            <p style="font-size:0.9rem; color:var(--text-light); margin-bottom:16px;">
+                No ESP32 connection details were found in the database or environment config. Enter your ESP32 IP address and device credentials to continue.
+            </p>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="setupEspIp">ESP32 IP Address</label>
+                    <input type="text" id="setupEspIp" placeholder="e.g. 192.168.1.50" autocomplete="off">
+                </div>
+                <div class="form-group">
+                    <label for="setupEspPort">API Port</label>
+                    <input type="number" id="setupEspPort" min="1" max="65535" value="82">
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="setupEspUser">ESP32 Username</label>
+                <input type="text" id="setupEspUser" placeholder="e.g. Admin" autocomplete="username">
+            </div>
+            <div class="form-group">
+                <label for="setupEspPass">ESP32 Password</label>
+                <input type="password" id="setupEspPass" placeholder="Enter ESP32 password" autocomplete="current-password">
+            </div>
+            <button id="setupSaveBtn" class="button" style="width:100%; margin-bottom:0;" onclick="submitEspSetup()">Save &amp; Connect</button>
+        </div>
+    </div>
+
     <div id="toast"></div>
-    <script src="/static/app.js?v=20.10.10"></script>
+    <script src="/static/app.js?v=21.3.1"></script>
 </body>
 </html>

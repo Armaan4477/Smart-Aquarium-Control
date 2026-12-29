@@ -6,14 +6,177 @@
     <title>Schedules - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
     <script src="/static/theme.js?v=20.10.8"></script>
-    <link rel="stylesheet" href="/static/style.css?v=20.10.9">
+    <link rel="stylesheet" href="/static/style.css?v=20.10.11">
+    <style>
+        .subsection-card {
+            background-color: var(--card-color);
+            border-radius: var(--border-radius);
+            box-shadow: var(--shadow);
+            margin-bottom: 18px;
+            overflow: hidden;
+            transition: var(--transition);
+            border: 1px solid var(--border-color);
+        }
+        .subsection-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 14px;
+            padding: 18px 24px;
+            cursor: pointer;
+            user-select: none;
+            transition: background-color 0.2s ease;
+        }
+        .subsection-header:hover {
+            background-color: var(--surface-alt);
+        }
+        .subsection-title-wrap h3 {
+            color: var(--primary-color);
+            font-size: 1.25rem;
+            margin: 0 0 3px 0;
+        }
+        .subsection-subtitle {
+            font-size: 0.88rem;
+            color: var(--text-light);
+            margin: 0;
+        }
+        .toggle-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 14px;
+            border-radius: 999px;
+            background: rgba(25, 118, 210, 0.12);
+            color: var(--primary-color);
+            font-size: 0.86rem;
+            font-weight: 600;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .subsection-body {
+            display: none;
+            padding: 20px 24px 24px 24px;
+            border-top: 1px solid var(--border-color);
+        }
+        .subsection-card.open .subsection-body {
+            display: block;
+        }
+        .changed-indicator .subsection-header {
+            background-color: transparent !important;
+        }
+        .info-note.warn {
+            background-color: rgba(244, 67, 54, 0.12);
+            border-left-color: var(--error-color);
+            color: var(--error-color);
+        }
+        .list-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin: 24px 0 12px 0;
+        }
+        .list-header-right {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .filter-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .filter-pill {
+            padding: 6px 14px;
+            border-radius: 999px;
+            border: 1px solid var(--border-color);
+            background-color: var(--card-color);
+            color: var(--text-color);
+            font-size: 0.86rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: var(--transition);
+        }
+        .filter-pill:hover {
+            border-color: var(--primary-color);
+            color: var(--primary-color);
+        }
+        .filter-pill.active {
+            background-color: var(--primary-color);
+            border-color: var(--primary-color);
+            color: #fff;
+        }
+        .schedule-table tr.disabled {
+            opacity: 0.72;
+        }
+        .relay-subtag {
+            display: inline-block;
+            margin-top: 3px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 0.74rem;
+            font-weight: 600;
+            background: rgba(3, 169, 244, 0.14);
+            color: var(--primary-color);
+        }
+        .wm-adjust-note {
+            font-size: 0.88rem;
+            color: var(--text-light);
+            text-align: right;
+            line-height: 1.4;
+        }
+        .wm-settings-link {
+            background: rgba(25, 118, 210, 0.12);
+            color: var(--primary-color);
+            border: 1px solid rgba(25, 118, 210, 0.35);
+            border-radius: 999px;
+            padding: 6px 12px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: var(--transition);
+            margin-left: 4px;
+        }
+        .wm-settings-link:hover {
+            background: var(--primary-color);
+            color: #fff;
+            border-color: var(--primary-color);
+        }
+        .empty-state {
+            text-align: center;
+            padding: 24px;
+            background: var(--card-color);
+            border: 1px solid var(--border-color);
+            border-radius: var(--border-radius);
+            color: var(--text-light);
+            font-size: 0.96rem;
+        }
+        @media (max-width: 768px) {
+            .subsection-header { padding: 15px 16px; }
+            .subsection-body { padding: 16px; }
+            .wm-adjust-note { text-align: center; }
+            [data-theme="dark"] .subsection-card,
+            [data-theme="dark"] .subsection-header,
+            [data-theme="dark"] .filter-pill,
+            [data-theme="dark"] .empty-state {
+                background-color: #000000 !important;
+                border-color: #222222 !important;
+            }
+            [data-theme="dark"] .filter-pill.active {
+                background-color: var(--primary-color) !important;
+                border-color: var(--primary-color) !important;
+            }
+        }
+    </style>
 </head>
 <body>
     <header>
         <div class="header-bar">
             <div class="header-title">
                 <h1>Schedules</h1>
-                <p>Manage daily recurring equipment schedules</p>
+                <p>Manage daily equipment schedules &amp; Wavemaker intervals</p>
             </div>
             <div class="header-controls">
                 <button class="btn btn-header btn-sm" onclick="toggleTheme()"></button>
@@ -24,38 +187,100 @@
         <div class="header-actions">
             <a href="/" class="button">Back to Dashboard</a>
         </div>
-        <div class="info-note">
-            <strong>Note:</strong> WaveMaker scheduling now uses periodic intervals instead of daily main schedules. To change WaveMaker scheduling, go to <a href="/wavemaker">Device Settings &rarr; Wavemaker Control</a>.
-        </div>
-        <div class="card">
-            <h3 id="formTitle">Add Schedule</h3>
-            <div class="form-group">
-                <label for="relaySelect">Select Relay:</label>
-                <select id="relaySelect">
-                    <option value="" disabled selected>Select Relay</option>
-                    <option value="2">Light</option>
-                    <option value="3">Air Pump</option>
-                </select>
+
+        <!-- Sub-section 1: Light & Air Pump Daily Schedule (Hidden Menu) -->
+        <div class="subsection-card" id="dailySectionCard">
+            <div class="subsection-header" onclick="toggleSection('daily')">
+                <div class="subsection-title-wrap">
+                    <h3 id="formTitle">Light &amp; Air Pump Schedule</h3>
+                    <p class="subsection-subtitle">Add or edit recurring weekly ON/OFF schedules</p>
+                </div>
+                <span class="toggle-pill" id="dailyTogglePill">+ Add Schedule &#9662;</span>
             </div>
-            <div class="form-group">
-                <label for="onTime">Start Time:</label>
-                <input type="time" id="onTime">
+            <div class="subsection-body" id="dailySectionBody">
+                <div class="form-group">
+                    <label for="relaySelect">Select Relay:</label>
+                    <select id="relaySelect">
+                        <option value="" disabled selected>Select Relay</option>
+                        <option value="2">Light</option>
+                        <option value="3">Air Pump</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="onTime">Start Time:</label>
+                    <input type="time" id="onTime">
+                </div>
+                <div class="form-group">
+                    <label for="offTime">End Time:</label>
+                    <input type="time" id="offTime">
+                </div>
+                <div class="form-group">
+                    <label>Select Days:</label>
+                    <div class="day-checkboxes" id="daysGrid"></div>
+                </div>
+                <button id="saveBtn" class="button" style="width:100%;" onclick="saveSchedule()">Add Schedule</button>
+                <button id="cancelBtn" class="button hidden" style="width:100%; margin-top:10px; background-color:#757575;" onclick="cancelEdit()">Cancel Edit</button>
             </div>
-            <div class="form-group">
-                <label for="offTime">End Time:</label>
-                <input type="time" id="offTime">
-            </div>
-            <div class="form-group">
-                <label>Select Days:</label>
-                <div class="day-checkboxes" id="daysGrid"></div>
-            </div>
-            <button id="saveBtn" class="button" style="width:100%;" onclick="saveSchedule()">Add Schedule</button>
-            <button id="cancelBtn" class="button hidden" style="width:100%; margin-top:10px; background-color:#757575;" onclick="cancelEdit()">Cancel Edit</button>
         </div>
 
-        <div class="header-actions" style="margin-top:8px;">
+        <!-- Sub-section 2: Wavemaker Interval Settings (Hidden Menu) -->
+        <div class="subsection-card" id="wmCard">
+            <div class="subsection-header" onclick="toggleSection('wm')">
+                <div class="subsection-title-wrap">
+                    <h3>Wavemaker Settings</h3>
+                    <p class="subsection-subtitle" id="wmSummaryText">Loading periodic interval settings...</p>
+                </div>
+                <span class="toggle-pill" id="wmTogglePill">Configure &#9662;</span>
+            </div>
+            <div class="subsection-body" id="wmSectionBody">
+                <div class="switch-container">
+                    <div>
+                        <strong style="font-size:1.02rem;">Enable Wavemaker Interval Schedule</strong>
+                        <p style="margin:0; font-size:0.86rem; color:var(--text-light);">Automatically cycles WaveMaker (Relay 1) inside the allowed daily window</p>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="wmEnabled">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+
+                <div class="grid-2">
+                    <div class="form-group">
+                        <label for="wmStartTime">Start Time (Allowed Window Start)</label>
+                        <input type="time" id="wmStartTime" value="10:00">
+                    </div>
+                    <div class="form-group">
+                        <label for="wmEndTime">End Time (Allowed Window End)</label>
+                        <input type="time" id="wmEndTime" value="22:00">
+                    </div>
+                    <div class="form-group">
+                        <label for="activationMinutes">Activation Duration (Minutes)</label>
+                        <input type="number" id="activationMinutes" min="1" max="1440" value="5">
+                        <small style="display:block; margin-top:4px; font-size:0.82rem; color:var(--text-light);">How long the wavemaker runs each cycle (e.g. 5 min)</small>
+                    </div>
+                    <div class="form-group">
+                        <label for="intervalMinutes">Interval Duration (Minutes)</label>
+                        <input type="number" id="intervalMinutes" min="1" max="1440" value="60">
+                        <small id="intervalHint" style="display:block; margin-top:4px; font-size:0.82rem; color:var(--text-light);">Wait time after cycle stops before starting next cycle (60 min = 1h 0m)</small>
+                    </div>
+                </div>
+
+                <div id="previewBox" class="info-note">Loading Wavemaker schedule...</div>
+                <button id="saveWmBtn" class="btn" style="width:100%;" onclick="saveWavemaker()">Save Settings</button>
+            </div>
+        </div>
+
+        <!-- Unified Schedule List -->
+        <div class="list-header">
             <h3 style="color:var(--primary-color); margin:0;">Configured Schedules</h3>
-            <button class="btn btn-sm btn-secondary" onclick="loadSchedules()">Refresh</button>
+            <div class="list-header-right">
+                <div class="filter-pills">
+                    <button type="button" class="filter-pill active" data-filter="all" onclick="setListFilter('all')">All (<span id="countAll">0</span>)</button>
+                    <button type="button" class="filter-pill" data-filter="equipment" onclick="setListFilter('equipment')">Light &amp; Air Pump (<span id="countEquip">0</span>)</button>
+                    <button type="button" class="filter-pill" data-filter="wavemaker" onclick="setListFilter('wavemaker')">WaveMaker (<span id="countWm">0</span>)</button>
+                </div>
+                <button class="btn btn-sm btn-secondary" onclick="loadAllSchedules()">Refresh</button>
+            </div>
         </div>
         <table class="schedule-table main-sched-table" id="schedTable">
             <tr>
@@ -67,13 +292,65 @@
                 <th>Action</th>
             </tr>
         </table>
+        <div id="emptyScheduleMsg" class="empty-state" style="display:none;">No schedules found in this view.</div>
     </div>
     <div id="toast"></div>
     <script>
         const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-        const relayNames = { 1: 'WaveMaker', 2: 'Light', 3: 'Air Pump' };
+        const relayNames = { 1: 'WaveMaker (Legacy)', 2: 'Light', 3: 'Air Pump' };
         let allSchedules = [];
+        let wavemakerData = { enabled: false, slots: [] };
         let editingId = null;
+        let currentFilter = 'all';
+
+        const wmTracker = initDirtyTracker({
+            card: 'wmCard',
+            btn: 'saveWmBtn',
+            defaultLabel: 'Save Settings',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('wmEnabled').checked,
+                document.getElementById('wmStartTime').value,
+                document.getElementById('wmEndTime').value,
+                document.getElementById('activationMinutes').value,
+                document.getElementById('intervalMinutes').value
+            ])
+        });
+
+        function isSectionOpen(name) {
+            const card = document.getElementById(name === 'wm' ? 'wmCard' : 'dailySectionCard');
+            return card && card.classList.contains('open');
+        }
+
+        function setSectionOpen(name, open) {
+            const card = document.getElementById(name === 'wm' ? 'wmCard' : 'dailySectionCard');
+            const pill = document.getElementById(name === 'wm' ? 'wmTogglePill' : 'dailyTogglePill');
+            if (!card || !pill) return;
+            card.classList.toggle('open', open);
+            if (name === 'wm') {
+                pill.innerHTML = open ? 'Hide &#9652;' : 'Configure &#9662;';
+            } else {
+                const label = editingId !== null ? 'Edit Schedule' : '+ Add Schedule';
+                pill.innerHTML = open ? 'Hide &#9652;' : (label + ' &#9662;');
+            }
+        }
+
+        function toggleSection(name) {
+            setSectionOpen(name, !isSectionOpen(name));
+        }
+
+        function openWavemakerSection() {
+            setSectionOpen('wm', true);
+            const card = document.getElementById('wmCard');
+            if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
+        function setListFilter(filter) {
+            currentFilter = filter;
+            document.querySelectorAll('.filter-pill').forEach(p => {
+                p.classList.toggle('active', p.getAttribute('data-filter') === filter);
+            });
+            renderUnifiedScheduleTable();
+        }
 
         function initDays() {
             const g = document.getElementById('daysGrid');
@@ -84,20 +361,29 @@
             });
         }
 
-        async function loadSchedules() {
-            try {
-                allSchedules = await apiJson('/api/esp32/schedules');
-                const table = document.getElementById('schedTable');
-                table.innerHTML = `<tr>
-                    <th>Relay</th>
-                    <th>On Time</th>
-                    <th>Off Time</th>
-                    <th>Days</th>
-                    <th>Status</th>
-                    <th>Action</th>
-                </tr>`;
+        function renderUnifiedScheduleTable() {
+            const table = document.getElementById('schedTable');
+            const emptyMsg = document.getElementById('emptyScheduleMsg');
+            table.innerHTML = `<tr>
+                <th>Relay</th>
+                <th>On Time</th>
+                <th>Off Time</th>
+                <th>Days</th>
+                <th>Status</th>
+                <th>Action</th>
+            </tr>`;
+
+            const wmSlots = Array.isArray(wavemakerData.slots) ? wavemakerData.slots : [];
+            document.getElementById('countEquip').textContent = allSchedules.length;
+            document.getElementById('countWm').textContent = wmSlots.length;
+            document.getElementById('countAll').textContent = allSchedules.length + wmSlots.length;
+
+            let renderedCount = 0;
+
+            if (currentFilter === 'all' || currentFilter === 'equipment') {
                 allSchedules.forEach((s, idx) => {
                     const row = table.insertRow();
+                    if (!s.enabled) row.classList.add('disabled');
                     const relayVal = s.relay !== undefined ? s.relay : s.relayNumber;
                     const activeDays = (s.daysOfWeek || []).map((v, i) => v ? dayNames[i] : null).filter(Boolean).join(', ');
                     row.insertCell(0).textContent = relayNames[relayVal] || relayVal;
@@ -107,23 +393,64 @@
                     row.insertCell(4).textContent = s.enabled ? 'Active' : 'Inactive';
 
                     const act = row.insertCell(5);
-                    const tBtn = document.createElement('button');
-                    tBtn.className = 'action-button ' + (s.enabled ? 'deactivate' : 'activate');
-                    tBtn.textContent = s.enabled ? 'Deactivate' : 'Activate';
-                    tBtn.onclick = () => toggleSchedule(idx, !s.enabled);
+                    if (relayVal != 1) {
+                        const tBtn = document.createElement('button');
+                        tBtn.className = 'action-button ' + (s.enabled ? 'deactivate' : 'activate');
+                        tBtn.textContent = s.enabled ? 'Deactivate' : 'Activate';
+                        tBtn.onclick = () => toggleSchedule(idx, !s.enabled);
 
-                    const eBtn = document.createElement('button');
-                    eBtn.className = 'action-button edit';
-                    eBtn.textContent = 'Edit';
-                    eBtn.onclick = () => startEdit(idx);
+                        const eBtn = document.createElement('button');
+                        eBtn.className = 'action-button edit';
+                        eBtn.textContent = 'Edit';
+                        eBtn.onclick = () => startEdit(idx);
+
+                        act.append(tBtn, eBtn);
+                    }
 
                     const dBtn = document.createElement('button');
                     dBtn.className = 'action-button delete';
                     dBtn.textContent = 'Delete';
                     dBtn.onclick = () => deleteSchedule(idx);
-
-                    act.append(tBtn, eBtn, dBtn);
+                    act.append(dBtn);
+                    renderedCount++;
                 });
+            }
+
+            if (currentFilter === 'all' || currentFilter === 'wavemaker') {
+                wmSlots.forEach((slotText) => {
+                    const parts = String(slotText).split('-');
+                    const row = table.insertRow();
+                    if (!wavemakerData.enabled) row.classList.add('disabled');
+
+                    const c0 = row.insertCell(0);
+                    c0.innerHTML = '<span>WaveMaker</span><span class="relay-subtag">Interval</span>';
+                    row.insertCell(1).textContent = parts[0] || '--:--';
+                    row.insertCell(2).textContent = parts[1] || '--:--';
+                    row.insertCell(3).textContent = 'Every Day';
+                    row.insertCell(4).textContent = wavemakerData.enabled ? 'Active' : 'Inactive';
+
+                    const act = row.insertCell(5);
+                    const hint = document.createElement('span');
+                    hint.className = 'wm-adjust-note';
+                    hint.innerHTML = 'Adjust in <button type="button" class="wm-settings-link" onclick="openWavemakerSection()">Wavemaker Settings</button>';
+                    act.append(hint);
+                    renderedCount++;
+                });
+            }
+
+            emptyMsg.style.display = renderedCount === 0 ? 'block' : 'none';
+        }
+
+        async function loadAllSchedules() {
+            try {
+                const [schedules, wm] = await Promise.all([
+                    apiJson('/api/esp32/schedules'),
+                    apiJson('/api/esp32/wavemaker')
+                ]);
+                allSchedules = Array.isArray(schedules) ? schedules : [];
+                wavemakerData = wm || { enabled: false, slots: [] };
+                applyWavemakerFormValues(wavemakerData);
+                renderUnifiedScheduleTable();
             } catch (err) {
                 showToast('Failed to load schedules: ' + err.message, 'error');
             }
@@ -134,7 +461,8 @@
             if (!s) return;
             const relayVal = s.relay !== undefined ? s.relay : s.relayNumber;
             if (relayVal == 1) {
-                showToast('WaveMaker schedules are now managed in Device Settings -> Wavemaker Control', 'error');
+                openWavemakerSection();
+                showToast('WaveMaker schedules are adjusted in Wavemaker Settings above', 'error');
                 return;
             }
             editingId = idx;
@@ -142,10 +470,12 @@
             document.getElementById('onTime').value = String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0');
             document.getElementById('offTime').value = String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0');
             document.querySelectorAll('.dayCb').forEach((cb, i) => { cb.checked = !!(s.daysOfWeek && s.daysOfWeek[i]); });
-            document.getElementById('formTitle').textContent = 'Edit Schedule';
+            document.getElementById('formTitle').textContent = 'Edit Light / Air Pump Schedule';
             document.getElementById('saveBtn').textContent = 'Save Changes';
             document.getElementById('cancelBtn').classList.remove('hidden');
-            window.scrollTo(0, 0);
+            setSectionOpen('daily', true);
+            const card = document.getElementById('dailySectionCard');
+            if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
 
         function cancelEdit() {
@@ -154,9 +484,10 @@
             document.getElementById('onTime').value = '';
             document.getElementById('offTime').value = '';
             document.querySelectorAll('.dayCb').forEach(cb => { cb.checked = false; });
-            document.getElementById('formTitle').textContent = 'Add Schedule';
+            document.getElementById('formTitle').textContent = 'Light & Air Pump Schedule';
             document.getElementById('saveBtn').textContent = 'Add Schedule';
             document.getElementById('cancelBtn').classList.add('hidden');
+            setSectionOpen('daily', isSectionOpen('daily'));
         }
 
         async function saveSchedule() {
@@ -178,7 +509,7 @@
                 });
                 showToast(editingId !== null ? 'Schedule updated' : 'Schedule added', 'success');
                 cancelEdit();
-                loadSchedules();
+                loadAllSchedules();
             } catch (err) {
                 showToast('Failed to save schedule: ' + err.message, 'error');
             }
@@ -192,7 +523,7 @@
                     body: JSON.stringify({ id, enabled })
                 });
                 showToast(enabled ? 'Schedule activated' : 'Schedule deactivated', 'success');
-                loadSchedules();
+                loadAllSchedules();
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');
             }
@@ -202,13 +533,140 @@
             try {
                 await apiJson('/api/esp32/schedule/delete?id=' + id, { method: 'DELETE' });
                 showToast('Schedule deleted', 'success');
-                loadSchedules();
+                loadAllSchedules();
             } catch (err) {
                 showToast('Failed: ' + err.message, 'error');
             }
         }
 
-        document.addEventListener('DOMContentLoaded', () => { initDays(); loadSchedules(); });
+        /* Wavemaker Configuration Helpers */
+        function fmtMinToHm(mins) {
+            const m = parseInt(mins, 10);
+            if (isNaN(m) || m <= 0) return '0m';
+            const h = Math.floor(m / 60);
+            const r = m % 60;
+            return h > 0 ? `${m} min = ${h}h ${r}m` : `${m} min`;
+        }
+
+        function fmtMinOfDay(minOfDay) {
+            const m = ((minOfDay % 1440) + 1440) % 1440;
+            return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+        }
+
+        function previewCycleMath() {
+            const act = parseInt(document.getElementById('activationMinutes').value, 10);
+            const ivl = parseInt(document.getElementById('intervalMinutes').value, 10);
+            const hint = document.getElementById('intervalHint');
+            if (hint) {
+                hint.textContent = 'Wait time after cycle stops before starting next cycle (' + fmtMinToHm(ivl) + ')';
+            }
+
+            const box = document.getElementById('previewBox');
+            const st = document.getElementById('wmStartTime').value;
+            const en = document.getElementById('wmEndTime').value;
+            if (!st || !en || isNaN(act) || isNaN(ivl) || act < 1 || ivl < 1) {
+                box.className = 'info-note warn';
+                box.textContent = 'Enter valid Start Time, End Time, Activation Duration (>= 1 min), and Interval Duration (>= 1 min).';
+                return;
+            }
+            const [sh, sm] = st.split(':').map(Number);
+            const [eh, em] = en.split(':').map(Number);
+            const startMin = sh * 60 + sm;
+            const endMin = eh * 60 + em;
+            if (startMin === endMin) {
+                box.className = 'info-note warn';
+                box.textContent = 'Start Time and End Time cannot be identical.';
+                return;
+            }
+            const windowLen = endMin > startMin ? (endMin - startMin) : ((1440 - startMin) + endMin);
+            const step = act + ivl;
+            const cycles = Math.ceil(windowLen / step);
+            if (cycles > 240) {
+                box.className = 'info-note warn';
+                box.textContent = `Preview produces ${cycles} cycles (maximum 240 per day). Increase interval or activation duration, or narrow the time window.`;
+                return;
+            }
+            const firstEnd = fmtMinOfDay(startMin + Math.min(act, windowLen));
+            const secondStart = step < windowLen ? fmtMinOfDay(startMin + step) : null;
+            box.className = 'info-note';
+            let summary = `Window ${st} -> ${en}: ${cycles} cycle${cycles === 1 ? '' : 's'} (First: ${st} - ${firstEnd}`;
+            if (secondStart) {
+                const secondEnd = fmtMinOfDay(startMin + step + Math.min(act, windowLen - step));
+                summary += `, Next: ${secondStart} - ${secondEnd}`;
+            }
+            summary += '). Click Save Settings to update the schedule list below.';
+            box.textContent = summary;
+        }
+
+        function applyWavemakerFormValues(d) {
+            const st = String(d.startHour ?? 10).padStart(2, '0') + ':' + String(d.startMinute ?? 0).padStart(2, '0');
+            const en = String(d.endHour ?? 22).padStart(2, '0') + ':' + String(d.endMinute ?? 0).padStart(2, '0');
+            const act = d.activationMinutes ?? 5;
+            const ivl = d.intervalMinutes ?? 60;
+            const slots = Array.isArray(d.slots) ? d.slots : [];
+
+            document.getElementById('wmEnabled').checked = !!d.enabled;
+            document.getElementById('wmStartTime').value = st;
+            document.getElementById('wmEndTime').value = en;
+            document.getElementById('activationMinutes').value = act;
+            document.getElementById('intervalMinutes').value = ivl;
+
+            const summary = document.getElementById('wmSummaryText');
+            if (summary) {
+                summary.textContent = `${d.enabled ? 'Enabled' : 'Disabled'} · ${st}–${en} · ${act}m on / ${ivl}m wait (${slots.length} cycle${slots.length === 1 ? '' : 's'})`;
+            }
+
+            wmTracker.markSaved();
+            previewCycleMath();
+        }
+
+        async function saveWavemaker() {
+            const st = document.getElementById('wmStartTime').value;
+            const en = document.getElementById('wmEndTime').value;
+            const act = parseInt(document.getElementById('activationMinutes').value, 10);
+            const ivl = parseInt(document.getElementById('intervalMinutes').value, 10);
+            if (!st || !en || isNaN(act) || isNaN(ivl) || act < 1 || ivl < 1) {
+                showToast('Please enter valid window times and durations (>= 1 min)', 'error');
+                return;
+            }
+            const [sh, sm] = st.split(':').map(Number);
+            const [eh, em] = en.split(':').map(Number);
+            try {
+                await apiJson('/api/esp32/wavemaker/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        enabled: document.getElementById('wmEnabled').checked,
+                        startHour: sh,
+                        startMinute: sm,
+                        endHour: eh,
+                        endMinute: em,
+                        activationMinutes: act,
+                        intervalMinutes: ivl
+                    })
+                });
+                wmTracker.markSaved();
+                showToast('Wavemaker settings calculated and saved', 'success');
+                await loadAllSchedules();
+            } catch (err) {
+                showToast('Failed to save: ' + err.message, 'error');
+            }
+        }
+
+        ['wmEnabled', 'wmStartTime', 'wmEndTime', 'activationMinutes', 'intervalMinutes'].forEach(id => {
+            const el = document.getElementById(id);
+            el.addEventListener('input', previewCycleMath);
+            el.addEventListener('change', previewCycleMath);
+        });
+
+        document.addEventListener('DOMContentLoaded', () => {
+            initDays();
+            loadAllSchedules();
+            const params = new URLSearchParams(window.location.search);
+            if (params.get('section') === 'wavemaker' || window.location.hash === '#wavemaker') {
+                openWavemakerSection();
+            }
+        });
     </script>
 </body>
 </html>

@@ -152,3 +152,83 @@ def purge_old_records(retention_days: int):
     finally:
         conn.close()
     log.debug("Purge complete (retention=%d days)", retention_days)
+
+
+def _normalize_esp32_host(raw: str) -> str:
+    val = (raw or "").strip()
+    if val.startswith("http://"):
+        val = val[7:]
+    elif val.startswith("https://"):
+        val = val[8:]
+    return val.split("/", 1)[0].strip()
+
+
+def get_esp32_connection_config() -> dict:
+    """Return ESP32 connection settings from SQLite, falling back to config.py/env."""
+    import config as cfg
+
+    db_ip = _normalize_esp32_host(get_state("esp32_ip") or "")
+    db_port = get_state("esp32_port")
+    db_user = (get_state("esp32_user") or "").strip()
+    db_pass = get_state("esp32_pass")
+
+    env_ip = _normalize_esp32_host(getattr(cfg, "ESP32_IP", "") or "")
+    env_user = (getattr(cfg, "ESP32_USER", "") or "").strip()
+    env_pass = getattr(cfg, "ESP32_PASS", "") or ""
+    env_port = getattr(cfg, "ESP32_PORT", 82)
+
+    ip = db_ip or env_ip
+    try:
+        port = int(db_port) if db_port is not None and str(db_port).strip() else int(env_port)
+    except (TypeError, ValueError):
+        port = 82
+    user = db_user or env_user
+    password = db_pass if db_pass is not None else env_pass
+
+    configured = bool(ip and user and password)
+    if db_ip and db_user and db_pass is not None:
+        source = "db"
+    elif configured:
+        source = "env"
+    else:
+        source = "unconfigured"
+
+    return {
+        "ip": ip,
+        "port": port,
+        "username": user,
+        "password": password,
+        "has_password": bool(password),
+        "configured": configured,
+        "source": source,
+    }
+
+
+def set_esp32_connection_config(ip: str, username: str, password: str = None, port: int = 82) -> dict:
+    """Persist ESP32 connection settings into SQLite collector_state."""
+    clean_ip = _normalize_esp32_host(ip)
+    clean_user = (username or "").strip()
+    if not clean_ip:
+        raise ValueError("ESP32 IP address is required")
+    if not clean_user:
+        raise ValueError("ESP32 username is required")
+    try:
+        clean_port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid port number")
+    if clean_port < 1 or clean_port > 65535:
+        raise ValueError("Port must be between 1 and 65535")
+
+    current = get_esp32_connection_config()
+    if password is not None and password != "":
+        clean_pass = str(password)
+    elif current.get("password"):
+        clean_pass = current["password"]
+    else:
+        raise ValueError("ESP32 password is required")
+
+    set_state("esp32_ip", clean_ip)
+    set_state("esp32_port", clean_port)
+    set_state("esp32_user", clean_user)
+    set_state("esp32_pass", clean_pass)
+    return get_esp32_connection_config()

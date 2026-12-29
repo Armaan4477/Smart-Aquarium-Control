@@ -6,21 +6,20 @@ or edited directly when building locally.
 
 import os
 
-# ── ESP32 ──────────────────────────────────────────────────────────────────
-ESP32_IP   = os.environ.get("ESP32_IP", "192.168.29.7")
-ESP32_PORT = int(os.environ.get("ESP32_PORT", 82))   # Dedicated collector API server (Core 0 / emailLoop)
+# ── ESP32 (Optional env fallback; primary values are stored in SQLite via WebUI) ──
+ESP32_IP   = os.environ.get("ESP32_IP", "").strip()
+ESP32_PORT = int(os.environ.get("ESP32_PORT", 82))   # Dedicated collector API server (Port 82)
 
-# HTTP Basic Auth credentials (only used if the caller IP is NOT in the
-# ESP32 allowedIPs list; the RPi IP 192.168.29.3 is already whitelisted
-# so these won't normally be needed, but set them for safety).
-ESP32_USER = os.environ.get("ESP32_USER", "Admin")
-ESP32_PASS = os.environ.get("ESP32_PASS", "Admin")
+# HTTP Basic Auth credentials (optional env fallback; configured in WebUI & stored in DB)
+ESP32_USER = os.environ.get("ESP32_USER", "").strip()
+ESP32_PASS = os.environ.get("ESP32_PASS", "")
 
 # ── Polling intervals ──────────────────────────────────────────────────────
-POLL_STATUS_INTERVAL = int(os.environ.get("POLL_STATUS_INTERVAL", 60))   # seconds  — temperature + relay status (db save)
-POLL_LOGS_INTERVAL   = int(os.environ.get("POLL_LOGS_INTERVAL", 60))     # seconds  — system logs
-POLL_ERROR_INTERVAL  = int(os.environ.get("POLL_ERROR_INTERVAL", 30))    # seconds  — error checking & email alerts
-PING_INTERVAL        = int(os.environ.get("PING_INTERVAL", 30))          # seconds  — health check ping (ESP32 3x = 90s timeout)
+POLL_LIVE_STATE_INTERVAL = int(os.environ.get("POLL_LIVE_STATE_INTERVAL", 5))    # seconds  — live UI cache (in-memory only)
+POLL_STATUS_INTERVAL     = int(os.environ.get("POLL_STATUS_INTERVAL", 60))       # seconds  — temperature + relay status (db save)
+POLL_LOGS_INTERVAL       = int(os.environ.get("POLL_LOGS_INTERVAL", 60))         # seconds  — system logs
+POLL_ERROR_INTERVAL      = int(os.environ.get("POLL_ERROR_INTERVAL", 30))        # seconds  — error checking & email alerts
+PING_INTERVAL            = int(os.environ.get("PING_INTERVAL", 30))              # seconds  — health check ping (ESP32 3x = 90s timeout)
 
 # ── Data retention ─────────────────────────────────────────────────────────
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 30))               # purge records older than this

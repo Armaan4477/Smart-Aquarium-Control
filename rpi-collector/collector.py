@@ -34,6 +34,15 @@ latest_error_state = {
     "acknowledged_errors": 0,
 }
 
+latest_live_state_lock = threading.Lock()
+latest_live_state: dict = {}
+_latest_live_state_monotonic: float = 0.0
+
+latest_temp_schedules_lock = threading.Lock()
+latest_temp_schedules: list = []
+_last_seen_log_id = None
+_last_seen_temp_sched_ver = None
+
 # Uptime and ping tracking state
 # uptime_seconds is restored from the persistent DB on module load so that a
 # container restart does NOT reset the counter back to zero.
@@ -49,9 +58,101 @@ uptime_state = {
     "went_offline_at": None,  # wall-clock time when is_offline first became True
 }
 
-_ESP32_STATUS_URL = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/status"
-_ESP32_LOGS_URL   = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/logs"
-_AUTH = (config.ESP32_USER, config.ESP32_PASS)
+def _esp32_url_and_auth(path: str):
+    conn = db.get_esp32_connection_config()
+    if not conn["configured"]:
+        return None, None
+    return f"http://{conn['ip']}:{conn['port']}{path}", (conn["username"], conn["password"])
+
+
+def reset_connection_caches() -> None:
+    """Clear cached ESP32 state when connection IP or credentials change."""
+    global _latest_live_state_monotonic, _last_seen_log_id, _last_seen_temp_sched_ver
+    with latest_live_state_lock:
+        latest_live_state.clear()
+        _latest_live_state_monotonic = 0.0
+    with latest_temp_schedules_lock:
+        latest_temp_schedules.clear()
+    _last_seen_log_id = None
+    _last_seen_temp_sched_ver = None
+    uptime_state["failed_ping_count"] = 0
+    uptime_state["is_offline"] = False
+    uptime_state["went_offline_at"] = None
+
+
+def update_live_state_cache(data: dict) -> None:
+    """Update the in-memory live state and error caches from a fresh /api/status payload."""
+    global _latest_live_state_monotonic
+    if not isinstance(data, dict):
+        return
+    latest_error_state["active_errors"] = int(data.get("active_errors", 0))
+    latest_error_state["acknowledged_errors"] = int(data.get("acknowledged_errors", 0))
+    with latest_live_state_lock:
+        latest_live_state.clear()
+        latest_live_state.update(data)
+        latest_live_state["esp32_reachable"] = True
+        latest_live_state["cached_at"] = _now_iso()
+        _latest_live_state_monotonic = time.monotonic()
+
+
+def get_live_status_snapshot() -> dict:
+    """Return a copy of the latest cached live status (zero ESP32 hit)."""
+    conn = db.get_esp32_connection_config()
+    with latest_live_state_lock:
+        snap = dict(latest_live_state)
+    snap.setdefault("esp32_reachable", False)
+    snap["esp32_configured"] = conn["configured"]
+    snap["is_offline"] = uptime_state.get("is_offline", False)
+    snap["uptime_pending"] = uptime_state.get("uptime_pending", False)
+    snap["uptime_seconds"] = uptime_state.get("rpi_uptime_seconds", 0)
+    snap["docker_disabled"] = uptime_state.get("docker_disabled", False)
+    return snap
+
+
+def update_temp_schedules_cache(items) -> None:
+    if not isinstance(items, list):
+        return
+    with latest_temp_schedules_lock:
+        latest_temp_schedules.clear()
+        latest_temp_schedules.extend(items)
+
+
+def get_temp_schedules_snapshot() -> list:
+    with latest_temp_schedules_lock:
+        return list(latest_temp_schedules)
+
+
+def refresh_temp_schedules_cache() -> None:
+    data = _fetch("/temp-schedules")
+    if isinstance(data, list):
+        update_temp_schedules_cache(data)
+
+
+def _poll_live_state():
+    """Poll ESP32 /api/status at POLL_LIVE_STATE_INTERVAL to keep the Docker UI cache fresh."""
+    global _last_seen_log_id, _last_seen_temp_sched_ver
+    if is_maintenance_mode() or not db.get_esp32_connection_config()["configured"]:
+        return
+    data = _fetch("/api/status")
+    if data is None:
+        with latest_live_state_lock:
+            latest_live_state["esp32_reachable"] = False
+        return
+
+    update_live_state_cache(data)
+
+    last_log_id = data.get("last_log_id")
+    if last_log_id is not None:
+        if _last_seen_log_id is not None and last_log_id != _last_seen_log_id:
+            _last_seen_log_id = last_log_id
+            _poll_logs()
+        elif _last_seen_log_id is None:
+            _last_seen_log_id = last_log_id
+
+    temp_ver = data.get("temp_schedule_version")
+    if temp_ver is not None and (_last_seen_temp_sched_ver is None or temp_ver != _last_seen_temp_sched_ver):
+        _last_seen_temp_sched_ver = temp_ver
+        refresh_temp_schedules_cache()
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -71,10 +172,13 @@ def is_maintenance_mode() -> bool:
         return False
 
 
-def _fetch(url: str) -> dict | None:
-    """GET a JSON endpoint; returns parsed dict or None on any error."""
+def _fetch(path: str):
+    """GET an ESP32 JSON endpoint by path; returns parsed JSON or None on any error."""
+    url, auth = _esp32_url_and_auth(path)
+    if not url:
+        return None
     try:
-        resp = requests.get(url, auth=_AUTH, timeout=config.REQUEST_TIMEOUT)
+        resp = requests.get(url, auth=auth, timeout=config.REQUEST_TIMEOUT)
         resp.raise_for_status()
         return resp.json()
     except requests.exceptions.ConnectionError:
@@ -92,10 +196,10 @@ def _fetch(url: str) -> dict | None:
 
 def _poll_status():
     """Fetch /api/status and store in status_readings."""
-    if is_maintenance_mode():
+    if is_maintenance_mode() or not db.get_esp32_connection_config()["configured"]:
         return
     global last_status_poll
-    data = _fetch(_ESP32_STATUS_URL)
+    data = _fetch("/api/status")
     now  = _now_iso()
 
     if data is None:
@@ -143,6 +247,7 @@ def _poll_status():
             )
         latest_error_state["active_errors"] = int(data.get("active_errors", 0))
         latest_error_state["acknowledged_errors"] = int(data.get("acknowledged_errors", 0))
+        update_live_state_cache(data)
         last_status_poll = {"time": now, "ok": True, "error": None}
         int_log = f"{internal_c:.2f}°C" if internal_c is not None else "Disabled"
         ext_log = f"{external_c:.2f}°C" if external_c is not None else "Disabled"
@@ -165,12 +270,18 @@ def _current_email_slot(interval: int) -> int:
 
 
 def _poll_errors():
-    """Fetch /api/status to check for errors and trigger emails."""
-    if is_maintenance_mode():
+    """Check latest ESP32 status for errors and trigger alerts/status emails."""
+    if is_maintenance_mode() or not db.get_esp32_connection_config()["configured"]:
         return
-    data = _fetch(_ESP32_STATUS_URL)
+    data = None
+    with latest_live_state_lock:
+        if latest_live_state.get("esp32_reachable") and (time.monotonic() - _latest_live_state_monotonic) <= max(10, config.POLL_LIVE_STATE_INTERVAL * 2):
+            data = dict(latest_live_state)
     if data is None:
-        return
+        data = _fetch("/api/status")
+        if data is None:
+            return
+        update_live_state_cache(data)
 
     # --- Error-transition email logic ---
     current_active_errors = int(data.get("active_errors", 0))
@@ -226,7 +337,7 @@ def _poll_errors():
 
     if needs_email:
         # Re-fetch the latest status so the email contains the freshest data
-        fresh_data = _fetch(_ESP32_STATUS_URL)
+        fresh_data = _fetch("/api/status")
         if fresh_data is None:
             log.warning("Could not refresh status data before sending email; using existing data.")
             fresh_data = data
@@ -257,10 +368,10 @@ def _poll_errors():
 
 def _poll_logs():
     """Fetch /api/logs and store any new entries in log_entries."""
-    if is_maintenance_mode():
+    if is_maintenance_mode() or not db.get_esp32_connection_config()["configured"]:
         return
     global last_logs_poll
-    data = _fetch(_ESP32_LOGS_URL)
+    data = _fetch("/api/logs")
     now  = _now_iso()
 
     if data is None:
@@ -302,12 +413,14 @@ def _poll_logs():
 
 
 def _health_ping():
-    """Ping ESP32 every 10s to update uptime and check online status."""
+    """Ping ESP32 periodically to update uptime and check online status."""
     if is_maintenance_mode():
         return
-    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/ping"
+    url, auth = _esp32_url_and_auth("/api/ping")
+    if not url:
+        return
     try:
-        resp = requests.get(url, auth=_AUTH, timeout=3.0)
+        resp = requests.get(url, auth=auth, timeout=3.0)
         is_docker_disabled = False
         
         if resp.status_code == 403:
@@ -399,11 +512,12 @@ def _run_every(interval: int, fn):
 def start():
     """Start all background collector threads (daemon so they die with the process)."""
     for target, interval in [
-        (_health_ping, config.PING_INTERVAL),
-        (_poll_status, config.POLL_STATUS_INTERVAL),
-        (_poll_errors, config.POLL_ERROR_INTERVAL),
-        (_poll_logs,   config.POLL_LOGS_INTERVAL),
-        (_purge_loop,  None),          # _purge_loop handles its own sleep
+        (_health_ping,     config.PING_INTERVAL),
+        (_poll_live_state, config.POLL_LIVE_STATE_INTERVAL),
+        (_poll_status,     config.POLL_STATUS_INTERVAL),
+        (_poll_errors,     config.POLL_ERROR_INTERVAL),
+        (_poll_logs,       config.POLL_LOGS_INTERVAL),
+        (_purge_loop,      None),          # _purge_loop handles its own sleep
     ]:
         fn   = target if interval is None else (lambda t=target, i=interval: _run_every(i, t))
         name = target.__name__

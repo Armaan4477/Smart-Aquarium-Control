@@ -30,14 +30,14 @@
 #include <esp_ota_ops.h>
 #include <rom/rtc.h>
 
-#define FIRMWARE_VERSION "V21.3.0"
+#define FIRMWARE_VERSION "V21.3.1"
 #define FIRMWARE_DATE "27/12/2026"
 
 #include "page_main.h"
 #include "page_email_config.h"
 #include "page_docker_config.h"
 #include "page_display_ctrl.h"
-#include "page_wavemaker.h"
+#include "page_feeding_ctrl.h"
 #include "page_logs.h"
 #include "page_temp_ctrl.h"
 #include "page_temp_schedules.h"
@@ -356,6 +356,11 @@ struct WavemakerConfig {
   WavemakerSlot slots[WAVEMAKER_MAX_SLOTS];
 };
 
+struct FeedingConfig {
+  uint8_t magic;            // 0xF1 marks initialized feeding duration config
+  uint8_t durationMinutes;  // 1..30 minutes (default 5)
+};
+
 struct AllowedIP {
   char ip[16];
   char note[16];
@@ -394,12 +399,15 @@ const int IP_ALLOWLIST_ADDR = NTP_CONFIG_ADDR + sizeof(NtpConfig) + 1;
 const int MAX_ALLOWED_IPS = 20;
 const int AUTO_REBOOT_CONFIG_ADDR = IP_ALLOWLIST_ADDR + 1 + (MAX_ALLOWED_IPS * sizeof(AllowedIP));
 const int WAVEMAKER_CONFIG_ADDR = AUTO_REBOOT_CONFIG_ADDR + sizeof(AutoRebootConfig) + 1;
+const int FEEDING_CONFIG_ADDR = WAVEMAKER_CONFIG_ADDR + sizeof(WavemakerConfig) + 1;
+static_assert(FEEDING_CONFIG_ADDR + (int)sizeof(FeedingConfig) <= EEPROM_SIZE, "EEPROM layout exceeds EEPROM_SIZE");
 
 // --- Global Config & Static Collections (Zero-Heap) ---
 WifiConfig wifiConfig;
 NtpConfig ntpConfig;
 AutoRebootConfig autoRebootConfig;
 WavemakerConfig wavemakerConfig;
+FeedingConfig feedingConfig = { 0xF1, 5 };
 CalibrationData sensorCalibration = { 0.0f, 0.0f, true, true, 0xC1, 0 };
 DisplaySchedule displaySchedule = { 0xDA, 100, 0xB1, 8, 0, 22, 0, 0, true, 0, 0xD2 };
 EmailConfig emailConfig = { 0xE2, false, "", "", "" };
@@ -413,6 +421,7 @@ static size_t scheduleCount = 0;
 static const int MAX_TEMP_SCHEDULES = 6;
 static TemporarySchedule temporarySchedules[MAX_TEMP_SCHEDULES];
 static size_t tempScheduleCount = 0;
+static volatile uint32_t tempScheduleVersion = 0;
 static int tempScheduleIdCounter = 0;
 
 static AllowedIP allowedIPs[MAX_ALLOWED_IPS];
@@ -990,14 +999,16 @@ void broadcastRelayStates() {
   float internalRaw = s.waterTemp - sensorCalibration.internalOffset;
   float externalRaw = s.externalTemp - sensorCalibration.externalOffset;
 
-  char msg[416];
+  uint8_t feedDur = (feedingConfig.durationMinutes >= 1 && feedingConfig.durationMinutes <= 30) ? feedingConfig.durationMinutes : 5;
+
+  char msg[480];
   snprintf(msg, sizeof(msg),
            "{\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
            "\"temperature\":%.1f,\"externalTemperature\":%.1f,"
            "\"internalRawTemp\":%.2f,\"externalRawTemp\":%.2f,"
            "\"internalEnabled\":%s,\"externalEnabled\":%s,"
            "\"override1\":%s,\"override2\":%s,"
-           "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,"
+           "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,\"feedingDurationMinutes\":%u,"
            "\"relay1Name\":\"WaveMaker\",\"relay2Name\":\"Light\",\"relay3Name\":\"Air Pump\"}",
            (s.relay1State || s.overrideRelay1) ? "true" : "false",
            (s.relay2State || s.overrideRelay2) ? "true" : "false",
@@ -1009,7 +1020,8 @@ void broadcastRelayStates() {
            s.overrideRelay1 ? "true" : "false",
            s.overrideRelay2 ? "true" : "false",
            s.feedingModeActive ? "true" : "false",
-           timeRemaining);
+           timeRemaining,
+           feedDur);
 
   webSocket.broadcastTXT(msg);
 }
@@ -1034,15 +1046,16 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
 
     float internalRaw = s.waterTemp - sensorCalibration.internalOffset;
     float externalRaw = s.externalTemp - sensorCalibration.externalOffset;
+    uint8_t feedDur = (feedingConfig.durationMinutes >= 1 && feedingConfig.durationMinutes <= 30) ? feedingConfig.durationMinutes : 5;
 
-    char msg[416];
+    char msg[480];
     snprintf(msg, sizeof(msg),
              "{\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
              "\"temperature\":%.1f,\"externalTemperature\":%.1f,"
              "\"internalRawTemp\":%.2f,\"externalRawTemp\":%.2f,"
              "\"internalEnabled\":%s,\"externalEnabled\":%s,"
              "\"override1\":%s,\"override2\":%s,"
-             "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,"
+             "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,\"feedingDurationMinutes\":%u,"
              "\"relay1Name\":\"WaveMaker\",\"relay2Name\":\"Light\",\"relay3Name\":\"Air Pump\"}",
              (s.relay1State || s.overrideRelay1) ? "true" : "false",
              (s.relay2State || s.overrideRelay2) ? "true" : "false",
@@ -1054,7 +1067,8 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
              s.overrideRelay1 ? "true" : "false",
              s.overrideRelay2 ? "true" : "false",
              s.feedingModeActive ? "true" : "false",
-             timeRemaining);
+             timeRemaining,
+             feedDur);
 
     webSocket.sendTXT(num, msg);
   }
@@ -1796,6 +1810,25 @@ void loadWavemakerConfig() {
   }
 }
 
+void saveFeedingConfig() {
+  feedingConfig.magic = 0xF1;
+  EEPROM.put(FEEDING_CONFIG_ADDR, feedingConfig);
+  EEPROM.commit();
+  storeLogEntry("Feeding settings saved to EEPROM");
+}
+
+void loadFeedingConfig() {
+  FeedingConfig stored;
+  EEPROM.get(FEEDING_CONFIG_ADDR, stored);
+  if (stored.magic == 0xF1 && stored.durationMinutes >= 1 && stored.durationMinutes <= 30) {
+    feedingConfig = stored;
+  } else {
+    feedingConfig.magic = 0xF1;
+    feedingConfig.durationMinutes = 5;
+    saveFeedingConfig();
+  }
+}
+
 // --- Emergency Physical Switch Debounce Engine (With True State Restoration) ---
 void checkoverride1() {
   bool currentReading = (digitalRead(switch1Pin) == LOW);
@@ -2044,6 +2077,7 @@ void checkTemporarySchedules() {
         temporarySchedules[j] = temporarySchedules[j + 1];
       }
       tempScheduleCount--;
+      tempScheduleVersion++;
     } else {
       i++;
     }
@@ -2680,20 +2714,34 @@ esp_err_t handleFeedingModeToggle(httpd_req_t* req) {
       return httpdSend(req, 409, "application/json", "{\"error\":\"Cannot start Feeding Mode while physical override is active\"}");
     }
 
+    uint8_t durMin = 5;
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      durMin = feedingConfig.durationMinutes;
+      xSemaphoreGive(configMutex);
+    }
+    if (durMin < 1 || durMin > 30) durMin = 5;
+
+    bool wasActive = false;
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-      if (sysState.feedingModeActive) {
-        storeLogEntry("Feeding Mode reset while already active");
-      } else {
-        storeLogEntry("Feeding Mode activated for 5 minutes");
-      }
+      wasActive = sysState.feedingModeActive;
       sysState.feedingModeActive = true;
-      sysState.feedingModeEndTime = millis() + (5UL * 60UL * 1000UL);
+      sysState.feedingModeEndTime = millis() + ((unsigned long)durMin * 60UL * 1000UL);
       xSemaphoreGive(stateMutex);
     }
 
+    char logMsg[64];
+    if (wasActive) {
+      snprintf(logMsg, sizeof(logMsg), "Feeding Mode reset for %u minute%s", durMin, durMin == 1 ? "" : "s");
+    } else {
+      snprintf(logMsg, sizeof(logMsg), "Feeding Mode activated for %u minute%s", durMin, durMin == 1 ? "" : "s");
+    }
+    storeLogEntry(logMsg);
+
     syncRelayHardware();
     requestWsBroadcast();
-    return httpdSend(req, 200, "application/json", "{\"status\":\"started\",\"duration\":5}");
+    char res[64];
+    snprintf(res, sizeof(res), "{\"status\":\"started\",\"duration\":%u}", durMin);
+    return httpdSend(req, 200, "application/json", res);
   }
 
   return httpdSend(req, 400, "application/json", "{\"error\":\"Unknown action. Use start or stop\"}");
@@ -2804,13 +2852,29 @@ esp_err_t handleBackup(httpd_req_t* req) {
            autoRebootConfig.days[6] ? "true" : "false");
   httpd_resp_sendstr_chunk(req, chunk);
 
+  bool wmEn = false;
+  uint8_t wmSH = 10, wmSM = 0, wmEH = 22, wmEM = 0;
+  uint16_t wmAct = 5, wmIvl = 60;
+  uint8_t feedDur = 5;
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    wmEn = wavemakerConfig.enabled;
+    wmSH = wavemakerConfig.startHour;
+    wmSM = wavemakerConfig.startMinute;
+    wmEH = wavemakerConfig.endHour;
+    wmEM = wavemakerConfig.endMinute;
+    wmAct = wavemakerConfig.activationMinutes;
+    wmIvl = wavemakerConfig.intervalMinutes;
+    feedDur = (feedingConfig.durationMinutes >= 1 && feedingConfig.durationMinutes <= 30) ? feedingConfig.durationMinutes : 5;
+    xSemaphoreGive(configMutex);
+  }
+
   snprintf(chunk, sizeof(chunk),
            "\"wavemakerConfig\":{\"enabled\":%s,\"startHour\":%u,\"startMinute\":%u,"
            "\"endHour\":%u,\"endMinute\":%u,\"activationMinutes\":%u,\"intervalMinutes\":%u},",
-           wavemakerConfig.enabled ? "true" : "false",
-           wavemakerConfig.startHour, wavemakerConfig.startMinute,
-           wavemakerConfig.endHour, wavemakerConfig.endMinute,
-           wavemakerConfig.activationMinutes, wavemakerConfig.intervalMinutes);
+           wmEn ? "true" : "false", wmSH, wmSM, wmEH, wmEM, wmAct, wmIvl);
+  httpd_resp_sendstr_chunk(req, chunk);
+
+  snprintf(chunk, sizeof(chunk), "\"feedingConfig\":{\"durationMinutes\":%u},", feedDur);
   httpd_resp_sendstr_chunk(req, chunk);
 
   httpd_resp_sendstr_chunk(req, "\"allowedIPs\":[");
@@ -2852,7 +2916,7 @@ esp_err_t handleRestoreCheck(httpd_req_t* req) {
   const char* expected[] = {
     "version", "schedules", "sensorCalibration", "displaySchedule", "emailConfig",
     "dockerConfig", "authConfig", "wifiConfig", "themeConfig", "ntpConfig",
-    "autoRebootConfig", "wavemakerConfig", "allowedIPs"
+    "autoRebootConfig", "wavemakerConfig", "feedingConfig", "allowedIPs"
   };
   int expectedCount = sizeof(expected) / sizeof(expected[0]);
 
@@ -3024,7 +3088,7 @@ esp_err_t handleRestore(httpd_req_t* req) {
     saveAutoRebootConfig();
   }
 
-  if (doc.containsKey("wavemakerConfig")) {
+  if (doc.containsKey("wavemakerConfig") && doc["wavemakerConfig"].is<JsonObject>()) {
     bool wmEn = doc["wavemakerConfig"]["enabled"] | false;
     uint8_t sH = (uint8_t)(doc["wavemakerConfig"]["startHour"] | 10);
     uint8_t sM = (uint8_t)(doc["wavemakerConfig"]["startMinute"] | 0);
@@ -3038,6 +3102,17 @@ esp_err_t handleRestore(httpd_req_t* req) {
       }
       xSemaphoreGive(configMutex);
       saveWavemakerConfig();
+    }
+  }
+
+  if (doc.containsKey("feedingConfig") && doc["feedingConfig"].is<JsonObject>()) {
+    int dur = doc["feedingConfig"]["durationMinutes"] | 5;
+    if (dur < 1 || dur > 30) dur = 5;
+    if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      feedingConfig.magic = 0xF1;
+      feedingConfig.durationMinutes = (uint8_t)dur;
+      xSemaphoreGive(configMutex);
+      saveFeedingConfig();
     }
   }
 
@@ -3175,7 +3250,7 @@ esp_err_t handleAddSchedule(httpd_req_t* req) {
       newSchedule.id = scheduleCount;
       newSchedule.relayNumber = doc["relay"].as<int>();
       if (newSchedule.relayNumber == 1) {
-        return httpdSend(req, 400, "application/json", "{\"error\":\"WaveMaker scheduling is managed in Device Settings -> Wavemaker Control\"}");
+        return httpdSend(req, 400, "application/json", "{\"error\":\"WaveMaker scheduling is managed in Main Schedules -> Wavemaker Settings\"}");
       }
       const char* onTime = doc["onTime"];
       const char* offTime = doc["offTime"];
@@ -3265,7 +3340,7 @@ esp_err_t handleEditSchedule(httpd_req_t* req) {
       updatedSchedule.id = id;
       updatedSchedule.relayNumber = doc["relay"].as<int>();
       if (updatedSchedule.relayNumber == 1) {
-        return httpdSend(req, 400, "application/json", "{\"error\":\"WaveMaker scheduling is managed in Device Settings -> Wavemaker Control\"}");
+        return httpdSend(req, 400, "application/json", "{\"error\":\"WaveMaker scheduling is managed in Main Schedules -> Wavemaker Settings\"}");
       }
       const char* onTime = doc["onTime"];
       const char* offTime = doc["offTime"];
@@ -3398,11 +3473,13 @@ esp_err_t handleRelayStatus(httpd_req_t* req) {
     }
   }
 
-  char json[320];
+  uint8_t feedDur = (feedingConfig.durationMinutes >= 1 && feedingConfig.durationMinutes <= 30) ? feedingConfig.durationMinutes : 5;
+
+  char json[384];
   snprintf(json, sizeof(json),
            "{\"1\":%s,\"2\":%s,\"3\":%s,"
            "\"temperature\":%.1f,"
-           "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,"
+           "\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld,\"feedingDurationMinutes\":%u,"
            "\"externalTemperature\":%.1f,"
            "\"internalEnabled\":%s,\"externalEnabled\":%s}",
            (s.relay1State || s.overrideRelay1) ? "true" : "false",
@@ -3411,6 +3488,7 @@ esp_err_t handleRelayStatus(httpd_req_t* req) {
            s.waterTemp,
            s.feedingModeActive ? "true" : "false",
            timeRemaining,
+           feedDur,
            s.externalTemp,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false");
@@ -3586,6 +3664,7 @@ esp_err_t handleAddTemporarySchedule(httpd_req_t* req) {
         }
 
         temporarySchedules[tempScheduleCount++] = newSchedule;
+        tempScheduleVersion++;
         xSemaphoreGive(configMutex);
 
         char ret[64];
@@ -3613,6 +3692,7 @@ esp_err_t handleDeleteTemporarySchedule(httpd_req_t* req) {
             temporarySchedules[j] = temporarySchedules[j + 1];
           }
           tempScheduleCount--;
+          tempScheduleVersion++;
           xSemaphoreGive(configMutex);
           storeLogEntry("Temporary schedule deleted successfully");
           return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
@@ -3823,11 +3903,6 @@ esp_err_t handleSaveDisplaySchedule(httpd_req_t* req) {
   return httpdSend(req, 200, "application/json", "{\"status\":\"success\"}");
 }
 
-esp_err_t handleWavemakerPage(httpd_req_t* req) {
-  if (!checkAuthentication(req)) return ESP_OK;
-  return httpdSend(req, 200, "text/html", wavemakerPage, HTTPD_RESP_USE_STRLEN, true);
-}
-
 esp_err_t handleGetWavemakerConfig(httpd_req_t* req) {
   if (!checkAuthentication(req)) return ESP_OK;
 
@@ -3949,6 +4024,85 @@ esp_err_t handleSaveWavemakerConfig(httpd_req_t* req) {
 
   char res[96];
   snprintf(res, sizeof(res), "{\"status\":\"success\",\"slotCount\":%u}", savedCount);
+  return httpdSend(req, 200, "application/json", res);
+}
+
+esp_err_t handleFeedingCtrlPage(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  return httpdSend(req, 200, "text/html", feedingCtrlPage, HTTPD_RESP_USE_STRLEN, true);
+}
+
+esp_err_t handleGetFeedingConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+
+  uint8_t durMin = 5;
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    durMin = feedingConfig.durationMinutes;
+    xSemaphoreGive(configMutex);
+  } else {
+    return httpdSend(req, 503, "application/json", "{\"error\":\"Config busy\"}");
+  }
+  if (durMin < 1 || durMin > 30) durMin = 5;
+
+  bool active = false;
+  long remaining = 0;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    active = sysState.feedingModeActive;
+    if (active) {
+      unsigned long now = millis();
+      if (sysState.feedingModeEndTime > now) {
+        remaining = (long)((sysState.feedingModeEndTime - now) / 1000UL);
+      }
+    }
+    xSemaphoreGive(stateMutex);
+  }
+
+  char res[128];
+  snprintf(res, sizeof(res),
+           "{\"durationMinutes\":%u,\"feedingModeActive\":%s,\"feedingModeTimeRemaining\":%ld}",
+           durMin, active ? "true" : "false", remaining);
+  return httpdSend(req, 200, "application/json", res, HTTPD_RESP_USE_STRLEN, true);
+}
+
+esp_err_t handleSaveFeedingConfig(httpd_req_t* req) {
+  if (!checkAuthentication(req)) return ESP_OK;
+  char body[256];
+  if (!httpdReadBody(req, body, sizeof(body))) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Body not received\"}");
+  }
+
+  StaticJsonAllocator<512> jsonAlloc;
+  JsonDocument doc(&jsonAlloc);
+  if (deserializeJson(doc, body)) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Invalid JSON\"}");
+  }
+
+  if (!doc.containsKey("durationMinutes") || (!doc["durationMinutes"].is<int>() && !doc["durationMinutes"].is<long>())) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Missing or invalid durationMinutes\"}");
+  }
+
+  int dur = doc["durationMinutes"].as<int>();
+  if (dur < 1 || dur > 30) {
+    return httpdSend(req, 400, "application/json", "{\"error\":\"Feeding duration must be between 1 and 30 minutes\"}");
+  }
+
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    feedingConfig.magic = 0xF1;
+    feedingConfig.durationMinutes = (uint8_t)dur;
+    xSemaphoreGive(configMutex);
+  } else {
+    return httpdSend(req, 503, "application/json", "{\"error\":\"Config busy\"}");
+  }
+
+  saveFeedingConfig();
+  requestWsBroadcast();
+
+  char logMsg[64];
+  snprintf(logMsg, sizeof(logMsg), "Feeding duration set to %d minute%s", dur, dur == 1 ? "" : "s");
+  storeLogEntry(logMsg);
+
+  char res[64];
+  snprintf(res, sizeof(res), "{\"status\":\"success\",\"durationMinutes\":%d}", dur);
   return httpdSend(req, 200, "application/json", res);
 }
 
@@ -4705,18 +4859,58 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
     if (diff > 0) remSec = (unsigned long)(diff / 1000UL);
   }
 
-  char json[512];
+  long feedingRemaining = 0;
+  if (s.feedingModeActive) {
+    unsigned long now = millis();
+    if (s.feedingModeEndTime > now) {
+      feedingRemaining = (long)((s.feedingModeEndTime - now) / 1000UL);
+    }
+  }
+  uint8_t feedDur = 5;
+  uint32_t tempVer = 0;
+  uint8_t dispOverride = 0;
+  uint8_t dispSensorMode = 0;
+  uint8_t dispBrightness = 100;
+  if (xSemaphoreTake(configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    feedDur = (feedingConfig.durationMinutes >= 1 && feedingConfig.durationMinutes <= 30) ? feedingConfig.durationMinutes : 5;
+    tempVer = tempScheduleVersion;
+    dispOverride = displaySchedule.overrideMode;
+    dispSensorMode = displaySchedule.sensorDisplayMode;
+    dispBrightness = displaySchedule.brightness;
+    xSemaphoreGive(configMutex);
+  } else {
+    feedDur = (feedingConfig.durationMinutes >= 1 && feedingConfig.durationMinutes <= 30) ? feedingConfig.durationMinutes : 5;
+    tempVer = tempScheduleVersion;
+    dispOverride = displaySchedule.overrideMode;
+    dispSensorMode = displaySchedule.sensorDisplayMode;
+    dispBrightness = displaySchedule.brightness;
+  }
+
+  uint32_t lastLogId = 0;
+  if (xSemaphoreTake(logMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    lastLogId = logIdCounter;
+    xSemaphoreGive(logMutex);
+  }
+
+  char json[896];
   snprintf(json, sizeof(json),
            "{\"internal_c\":%.2f,\"external_c\":%.2f,"
+           "\"internal_raw\":%.2f,\"external_raw\":%.2f,"
+           "\"internal_offset\":%.2f,\"external_offset\":%.2f,"
            "\"internal_enabled\":%s,\"external_enabled\":%s,"
            "\"relay1\":%s,\"relay2\":%s,\"relay3\":%s,"
            "\"override1\":%s,\"override2\":%s,"
            "\"active_errors\":%u,\"acknowledged_errors\":%u,"
            "\"time_synced\":%s,\"timestamp\":%s,"
+           "\"feeding_mode_active\":%s,\"feeding_mode_remaining_sec\":%ld,\"feeding_duration_minutes\":%u,"
+           "\"display_on\":%s,\"display_override_mode\":%u,\"display_sensor_mode\":%u,\"display_brightness\":%u,"
+           "\"temp_schedule_version\":%lu,\"ota_pending_mode\":%u,\"last_log_id\":%lu,"
            "\"webui_active\":%s,\"webui_manual\":%s,"
            "\"webui_remaining_sec\":%lu,\"docker_connected\":%s,"
            "\"free_heap\":%lu}",
            s.waterTemp, s.externalTemp,
+           s.internalRaw, s.externalRaw,
+           sensorCalibration.internalOffset, sensorCalibration.externalOffset,
            sensorCalibration.internalEnabled ? "true" : "false",
            sensorCalibration.externalEnabled ? "true" : "false",
            (s.relay1State || s.overrideRelay1) ? "true" : "false",
@@ -4727,6 +4921,16 @@ esp_err_t handleApiStatus(httpd_req_t* req) {
            s.activeErrors, s.acknowledgedErrors,
            s.validTimeSync ? "true" : "false",
            tsBuf,
+           s.feedingModeActive ? "true" : "false",
+           feedingRemaining,
+           feedDur,
+           s.oledPhysicalState ? "true" : "false",
+           dispOverride,
+           dispSensorMode,
+           dispBrightness,
+           (unsigned long)tempVer,
+           (unsigned)s.pendingUpdateMode,
+           (unsigned long)lastLogId,
            mainWebServerRunning ? "true" : "false",
            manualWebUiEnabled ? "true" : "false",
            remSec,
@@ -4805,7 +5009,7 @@ void startMainWebServer() {
   httpd_config_t httpConfig = HTTPD_DEFAULT_CONFIG();
   httpConfig.server_port = 80;
   httpConfig.ctrl_port = 32768;
-  httpConfig.max_uri_handlers = 80;
+  httpConfig.max_uri_handlers = 96;
   httpConfig.max_open_sockets = 7;
   httpConfig.lru_purge_enable = true;
   httpConfig.stack_size = 8192;
@@ -4854,9 +5058,11 @@ void startMainWebServer() {
       { "/displayctrl", HTTP_GET, handleDisplayCtrlPage, NULL },
       { "/display/schedule", HTTP_GET, handleGetDisplaySchedule, NULL },
       { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
-      { "/wavemaker", HTTP_GET, handleWavemakerPage, NULL },
       { "/api/wavemaker", HTTP_GET, handleGetWavemakerConfig, NULL },
       { "/api/wavemaker", HTTP_POST, handleSaveWavemakerConfig, NULL },
+      { "/feedingctrl", HTTP_GET, handleFeedingCtrlPage, NULL },
+      { "/api/feeding/config", HTTP_GET, handleGetFeedingConfig, NULL },
+      { "/api/feeding/config", HTTP_POST, handleSaveFeedingConfig, NULL },
       { "/emailConfig", HTTP_GET, handleEmailConfigPage, NULL },
       { "/api/emailConfig", HTTP_GET, handleGetEmailConfig, NULL },
       { "/api/emailConfig", HTTP_POST, handleSaveEmailConfig, NULL },
@@ -5011,6 +5217,7 @@ void setup() {
   loadNtpConfig();
   loadAutoRebootConfig();
   loadWavemakerConfig();
+  loadFeedingConfig();
   loadSchedulesFromEEPROM();
   loadIpAllowlistFromEEPROM();
   loadCalibrationSettings();
@@ -5117,7 +5324,7 @@ void setup() {
   httpd_config_t apiConfig = HTTPD_DEFAULT_CONFIG();
   apiConfig.server_port = 82;
   apiConfig.ctrl_port = 32769;
-  apiConfig.max_uri_handlers = 68;
+  apiConfig.max_uri_handlers = 80;
   apiConfig.max_open_sockets = 6;
   apiConfig.lru_purge_enable = true;
   apiConfig.stack_size = 8192;
@@ -5153,6 +5360,8 @@ void setup() {
       { "/display/schedule/save", HTTP_POST, handleSaveDisplaySchedule, NULL },
       { "/api/wavemaker", HTTP_GET, handleGetWavemakerConfig, NULL },
       { "/api/wavemaker", HTTP_POST, handleSaveWavemakerConfig, NULL },
+      { "/api/feeding/config", HTTP_GET, handleGetFeedingConfig, NULL },
+      { "/api/feeding/config", HTTP_POST, handleSaveFeedingConfig, NULL },
       { "/calibration/settings", HTTP_GET, handleGetCalibrationSettings, NULL },
       { "/calibration/save", HTTP_POST, handleSaveCalibrationSettings, NULL },
       { "/temperature/raw", HTTP_GET, handleGetRawTemperatureData, NULL },

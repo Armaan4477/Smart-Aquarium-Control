@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Docker &amp; Collector Config - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
 </head>
 <body>
@@ -24,6 +24,36 @@
         <div class="header-actions">
             <a href="/devicesettings" class="button">Back to Device Settings</a>
         </div>
+        <!-- ESP32 Connection Settings (Docker SQLite) -->
+        <div class="card" id="espConnCard">
+            <div class="header-actions" style="margin-bottom:14px;">
+                <h3 style="margin-bottom:0;">ESP32 Connection Settings</h3>
+                <span id="connSourceBadge" class="badge badge-ok">--</span>
+            </div>
+            <p style="font-size:0.9rem; color:var(--text-light); margin-bottom:14px;">
+                IP address, Port 82 API port, and HTTP Basic Auth credentials used by this Docker container to connect to your ESP32.
+            </p>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="espIp">ESP32 IP Address</label>
+                    <input type="text" id="espIp" placeholder="e.g. 192.168.1.50" autocomplete="off">
+                </div>
+                <div class="form-group">
+                    <label for="espPort">API Port</label>
+                    <input type="number" id="espPort" min="1" max="65535" value="82">
+                </div>
+                <div class="form-group">
+                    <label for="espUser">ESP32 Username</label>
+                    <input type="text" id="espUser" placeholder="e.g. Admin" autocomplete="username">
+                </div>
+                <div class="form-group">
+                    <label for="espPass">ESP32 Password (leave blank to keep current)</label>
+                    <input type="password" id="espPass" placeholder="Enter new password" autocomplete="new-password">
+                </div>
+            </div>
+            <button id="saveEspConnBtn" class="btn" onclick="saveEspConnection()">Save Connection Settings</button>
+        </div>
+
         <!-- Port 80 WebUI Temporary Override -->
         <div class="card">
             <div class="header-actions">
@@ -91,6 +121,18 @@
     </div>
     <div id="toast"></div>
     <script>
+        const espConnTracker = initDirtyTracker({
+            card: 'espConnCard',
+            btn: 'saveEspConnBtn',
+            defaultLabel: 'Save Connection Settings',
+            getSnapshot: () => JSON.stringify([
+                document.getElementById('espIp').value.trim(),
+                document.getElementById('espPort').value.trim(),
+                document.getElementById('espUser').value.trim(),
+                document.getElementById('espPass').value
+            ])
+        });
+
         const dockerTracker = initDirtyTracker({
             card: 'dockerCfgCard',
             btn: 'saveDockerCfgBtn',
@@ -98,21 +140,78 @@
             getSnapshot: () => String(document.getElementById('dockerEnabled').checked)
         });
 
+        async function loadEspConnection() {
+            try {
+                const c = await apiJson('/api/esp32_connection');
+                document.getElementById('espIp').value = c.ip || '';
+                document.getElementById('espPort').value = c.port || 82;
+                document.getElementById('espUser').value = c.username || '';
+                document.getElementById('espPass').value = '';
+                document.getElementById('espPass').placeholder = c.has_password ? 'Leave blank to keep current' : 'Enter ESP32 password';
+                const badge = document.getElementById('connSourceBadge');
+                if (c.source === 'db') {
+                    badge.textContent = 'Stored in DB';
+                    badge.className = 'badge badge-ok';
+                } else if (c.source === 'env') {
+                    badge.textContent = 'Env Fallback';
+                    badge.className = 'badge badge-warn';
+                } else {
+                    badge.textContent = 'Not Configured';
+                    badge.className = 'badge badge-err';
+                }
+                espConnTracker.markSaved();
+            } catch (e) {}
+        }
+
+        async function saveEspConnection() {
+            const ip = document.getElementById('espIp').value.trim();
+            const port = parseInt(document.getElementById('espPort').value || '82', 10);
+            const username = document.getElementById('espUser').value.trim();
+            const password = document.getElementById('espPass').value;
+            if (!ip || !username) {
+                showToast('ESP32 IP and username are required', 'error');
+                return;
+            }
+            try {
+                const res = await apiJson('/api/esp32_connection', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ip, port, username, password })
+                });
+                document.getElementById('espPass').value = '';
+                await loadEspConnection();
+                loadWebUiStatus();
+                loadDockerConfig();
+                showToast(res.reachable ? 'ESP32 connection saved & connected' : 'Connection saved (ESP32 currently unreachable)', res.reachable ? 'success' : 'error');
+            } catch (err) {
+                showToast('Failed to save connection: ' + err.message, 'error');
+            }
+        }
+
+        function applyWebUiBadge(s) {
+            const b = document.getElementById('port80Badge');
+            if (!b) return;
+            if (!s || s.esp32_reachable === false) {
+                b.textContent = 'ESP32 Offline';
+                b.className = 'badge badge-err';
+                return;
+            }
+            if (s.webui_active) {
+                const rem = s.webui_remaining_sec > 0 ? ' (' + Math.ceil(s.webui_remaining_sec / 60) + 'm left)' : ' (No timeout)';
+                b.textContent = 'Active' + (s.webui_manual ? rem : '');
+                b.className = 'badge badge-warn';
+            } else {
+                b.textContent = 'Stopped (RAM Saved)';
+                b.className = 'badge badge-ok';
+            }
+        }
+
         async function loadWebUiStatus() {
             try {
                 const s = await apiJson('/api/esp32/status');
-                const b = document.getElementById('port80Badge');
-                if (s.webui_active) {
-                    const rem = s.webui_remaining_sec > 0 ? ' (' + Math.ceil(s.webui_remaining_sec / 60) + 'm left)' : ' (No timeout)';
-                    b.textContent = 'Active' + (s.webui_manual ? rem : '');
-                    b.className = 'badge badge-warn';
-                } else {
-                    b.textContent = 'Stopped (RAM Saved)';
-                    b.className = 'badge badge-ok';
-                }
+                applyWebUiBadge(s);
             } catch (err) {
-                document.getElementById('port80Badge').textContent = 'ESP32 Offline';
-                document.getElementById('port80Badge').className = 'badge badge-err';
+                applyWebUiBadge(null);
             }
         }
 
@@ -196,9 +295,11 @@
         }
 
         document.addEventListener('DOMContentLoaded', () => {
+            loadEspConnection();
             loadWebUiStatus();
             loadDockerConfig();
             loadMaintenance();
+            startLocalLivePoll(applyWebUiBadge, 5000);
         });
     </script>
 </body>

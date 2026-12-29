@@ -13,11 +13,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - TZ=Asia/Kolkata
-      # Optional overrides (defaults match config.py):
-      # - ESP32_IP=192.168.29.7
-      # - ESP32_PORT=82
-      # - ESP32_USER=Admin
-      # - ESP32_PASS=Admin
+      # ESP32 IP, Port, Username, and Password are configured in the WebUI and stored in SQLite.
 
     networks:
       - proxy

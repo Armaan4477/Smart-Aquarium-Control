@@ -98,9 +98,9 @@ def page_display_ctrl():
     return app.send_static_file("displayctrl.html")
 
 
-@app.route("/wavemaker")
-def page_wavemaker():
-    return app.send_static_file("wavemaker.html")
+@app.route("/feedingctrl")
+def page_feeding_ctrl():
+    return app.send_static_file("feedingctrl.html")
 
 
 @app.route("/emailConfig")
@@ -146,7 +146,54 @@ def page_ntp_settings():
 @app.route("/api/config")
 def get_config():
     """Return frontend-needed configuration."""
-    return jsonify({"esp32_ip": config.ESP32_IP, "esp32_port": config.ESP32_PORT})
+    conn = db.get_esp32_connection_config()
+    return jsonify({
+        "esp32_ip": conn["ip"],
+        "esp32_port": conn["port"],
+        "esp32_configured": conn["configured"],
+    })
+
+
+@app.get("/api/esp32_connection")
+def get_esp32_connection():
+    """Return DB-backed ESP32 connection settings (never exposes password)."""
+    conn = db.get_esp32_connection_config()
+    return jsonify({
+        "ip": conn["ip"],
+        "port": conn["port"],
+        "username": conn["username"],
+        "has_password": conn["has_password"],
+        "configured": conn["configured"],
+        "source": conn["source"],
+    })
+
+
+@app.post("/api/esp32_connection")
+def save_esp32_connection():
+    """Save ESP32 IP, port, username, and password to SQLite DB."""
+    data = request.get_json(silent=True) or {}
+    ip = data.get("ip", "")
+    port = data.get("port", 82)
+    username = data.get("username", "")
+    password = data.get("password")
+    try:
+        updated = db.set_esp32_connection_config(ip=ip, username=username, password=password, port=port)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    collector.reset_connection_caches()
+    collector._health_ping()
+    collector._poll_live_state()
+    snap = collector.get_live_status_snapshot()
+    return jsonify({
+        "status": "ok",
+        "ip": updated["ip"],
+        "port": updated["port"],
+        "username": updated["username"],
+        "has_password": updated["has_password"],
+        "configured": updated["configured"],
+        "reachable": bool(snap.get("esp32_reachable", False)),
+    })
 
 
 # ── Docker-local Auth & IP Allowlist API (never hits ESP32) ────────────────
@@ -197,28 +244,34 @@ def save_docker_ip_allowlist():
 # ── Dedicated ESP32 Port 82 Forwarding (On-Demand Only) ────────────────────
 
 def _esp32_forward(esp32_path: str, method: str = None, timeout: int = None):
+    conn = db.get_esp32_connection_config()
+    if not conn["configured"]:
+        return jsonify({"error": "ESP32 connection not configured", "needs_setup": True}), 503
+
     method = method or request.method
     timeout = timeout or config.REQUEST_TIMEOUT
-    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}{esp32_path}"
+    url = f"http://{conn['ip']}:{conn['port']}{esp32_path}"
+    auth = (conn["username"], conn["password"])
     try:
         if method == "GET":
-            resp = requests.get(url, params=request.args, timeout=timeout)
+            resp = requests.get(url, params=request.args, auth=auth, timeout=timeout)
         elif method == "POST":
             if request.files and "update" in request.files:
                 f = request.files["update"]
                 resp = requests.post(
                     url,
                     files={"update": (f.filename or "firmware.bin", f.stream, f.mimetype or "application/octet-stream")},
+                    auth=auth,
                     timeout=120,
                 )
             elif request.is_json:
-                resp = requests.post(url, json=request.get_json(silent=True), timeout=timeout)
+                resp = requests.post(url, json=request.get_json(silent=True), auth=auth, timeout=timeout)
             elif request.form:
-                resp = requests.post(url, data=request.form, timeout=timeout)
+                resp = requests.post(url, data=request.form, auth=auth, timeout=timeout)
             else:
-                resp = requests.post(url, data=request.get_data(), headers={"Content-Type": request.content_type or "application/json"}, timeout=timeout)
+                resp = requests.post(url, data=request.get_data(), headers={"Content-Type": request.content_type or "application/json"}, auth=auth, timeout=timeout)
         elif method == "DELETE":
-            resp = requests.delete(url, params=request.args, timeout=timeout)
+            resp = requests.delete(url, params=request.args, auth=auth, timeout=timeout)
         else:
             return jsonify({"error": "Method not allowed"}), 405
 
@@ -234,29 +287,76 @@ def _esp32_forward(esp32_path: str, method: str = None, timeout: int = None):
         return jsonify({"error": "ESP32 unreachable or timed out"}), 502
 
 
+def _resp_status_code(res) -> int:
+    if isinstance(res, tuple) and len(res) >= 2:
+        return int(res[1])
+    return getattr(res, "status_code", 200)
+
+
+def _refresh_live_cache_async() -> None:
+    try:
+        collector._poll_live_state()
+    except Exception as e:
+        log.warning("Post-action live cache refresh failed: %s", e)
+
+
+@app.get("/api/live_status")
+def get_cached_live_status():
+    """Return latest ESP32 live status cached in memory by collector.py (zero ESP32 hit)."""
+    snap = collector.get_live_status_snapshot()
+    if not snap.get("cached_at") and not collector.is_maintenance_mode():
+        collector._poll_live_state()
+        snap = collector.get_live_status_snapshot()
+    return jsonify(snap)
+
+
+@app.get("/api/temp_schedules/cached")
+def get_cached_temp_schedules():
+    """Return latest temporary schedules cached by collector.py (zero ESP32 hit)."""
+    return jsonify(collector.get_temp_schedules_snapshot())
+
+
 @app.get("/api/esp32/status")
 def esp32_status():
-    return _esp32_forward("/api/status", "GET")
+    res = _esp32_forward("/api/status", "GET")
+    if _resp_status_code(res) == 200:
+        resp_obj = res[0] if isinstance(res, tuple) else res
+        payload = resp_obj.get_json(silent=True)
+        if isinstance(payload, dict):
+            collector.update_live_state_cache(payload)
+    return res
 
 
 @app.post("/api/esp32/webui")
 def esp32_webui_override():
-    return _esp32_forward("/api/webui/override", "POST")
+    res = _esp32_forward("/api/webui/override", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.route("/api/esp32/relay/<int:num>", methods=["GET", "POST"])
 def esp32_relay(num):
-    return _esp32_forward(f"/relay/{num}")
+    res = _esp32_forward(f"/relay/{num}")
+    if request.method == "POST" and _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/relay/oneclick")
 def esp32_oneclick():
-    return _esp32_forward("/relay/oneclick", "POST")
+    res = _esp32_forward("/relay/oneclick", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/feeding_mode")
 def esp32_feeding_mode():
-    return _esp32_forward("/api/feeding_mode", "POST")
+    res = _esp32_forward("/api/feeding_mode", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/error/clear")
@@ -269,6 +369,7 @@ def esp32_error_clear():
         resp, code = res, 200
     if code == 200:
         try:
+            collector._poll_live_state()
             collector._poll_status()
         except Exception as e:
             log.warning("Post-clear status refresh failed: %s", e)
@@ -292,37 +393,63 @@ def esp32_schedules():
 
 @app.post("/api/esp32/schedule/add")
 def esp32_schedule_add():
-    return _esp32_forward("/schedule/add", "POST")
+    res = _esp32_forward("/schedule/add", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/schedule/edit")
 def esp32_schedule_edit():
-    return _esp32_forward("/schedule/edit", "POST")
+    res = _esp32_forward("/schedule/edit", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/schedule/update")
 def esp32_schedule_update():
-    return _esp32_forward("/schedule/update", "POST")
+    res = _esp32_forward("/schedule/update", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.delete("/api/esp32/schedule/delete")
 def esp32_schedule_delete():
-    return _esp32_forward("/schedule/delete", "DELETE")
+    res = _esp32_forward("/schedule/delete", "DELETE")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.get("/api/esp32/temp-schedules")
 def esp32_temp_schedules():
-    return _esp32_forward("/temp-schedules", "GET")
+    res = _esp32_forward("/temp-schedules", "GET")
+    if _resp_status_code(res) == 200:
+        resp_obj = res[0] if isinstance(res, tuple) else res
+        payload = resp_obj.get_json(silent=True)
+        if isinstance(payload, list):
+            collector.update_temp_schedules_cache(payload)
+    return res
 
 
 @app.post("/api/esp32/temp-schedule/add")
 def esp32_temp_schedule_add():
-    return _esp32_forward("/temp-schedule/add", "POST")
+    res = _esp32_forward("/temp-schedule/add", "POST")
+    if _resp_status_code(res) == 200:
+        collector.refresh_temp_schedules_cache()
+        _refresh_live_cache_async()
+    return res
 
 
 @app.delete("/api/esp32/temp-schedule/delete")
 def esp32_temp_schedule_delete():
-    return _esp32_forward("/temp-schedule/delete", "DELETE")
+    res = _esp32_forward("/temp-schedule/delete", "DELETE")
+    if _resp_status_code(res) == 200:
+        collector.refresh_temp_schedules_cache()
+        _refresh_live_cache_async()
+    return res
 
 
 @app.get("/api/esp32/display/schedule")
@@ -332,7 +459,10 @@ def esp32_display_get():
 
 @app.post("/api/esp32/display/schedule/save")
 def esp32_display_save():
-    return _esp32_forward("/display/schedule/save", "POST")
+    res = _esp32_forward("/display/schedule/save", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.get("/api/esp32/wavemaker")
@@ -342,7 +472,23 @@ def esp32_wavemaker_get():
 
 @app.post("/api/esp32/wavemaker/save")
 def esp32_wavemaker_save():
-    return _esp32_forward("/api/wavemaker", "POST")
+    res = _esp32_forward("/api/wavemaker", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
+
+
+@app.get("/api/esp32/feeding/config")
+def esp32_feeding_get():
+    return _esp32_forward("/api/feeding/config", "GET")
+
+
+@app.post("/api/esp32/feeding/config")
+def esp32_feeding_save():
+    res = _esp32_forward("/api/feeding/config", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.get("/api/esp32/calibration/settings")
@@ -352,7 +498,10 @@ def esp32_cal_get():
 
 @app.post("/api/esp32/calibration/save")
 def esp32_cal_save():
-    return _esp32_forward("/calibration/save", "POST")
+    res = _esp32_forward("/calibration/save", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.get("/api/esp32/temperature/raw")
@@ -367,12 +516,18 @@ def esp32_time():
 
 @app.post("/api/esp32/sync_time")
 def esp32_sync_time():
-    return _esp32_forward("/api/sync_time", "POST")
+    res = _esp32_forward("/api/sync_time", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/sync_ntp")
 def esp32_sync_ntp():
-    return _esp32_forward("/api/sync_ntp", "POST")
+    res = _esp32_forward("/api/sync_ntp", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.route("/api/esp32/ntpConfig", methods=["GET", "POST"])
@@ -514,9 +669,12 @@ def _restore_docker_backup_fields(payload: dict) -> None:
 
 @app.get("/api/esp32/backup")
 def esp32_backup():
-    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/backup"
+    conn = db.get_esp32_connection_config()
+    if not conn["configured"]:
+        return jsonify({"error": "ESP32 connection not configured", "needs_setup": True}), 503
+    url = f"http://{conn['ip']}:{conn['port']}/api/backup"
     try:
-        resp = requests.get(url, timeout=config.REQUEST_TIMEOUT)
+        resp = requests.get(url, auth=(conn["username"], conn["password"]), timeout=config.REQUEST_TIMEOUT)
         resp.encoding = "utf-8"
         if resp.status_code != 200:
             return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
@@ -530,13 +688,16 @@ def esp32_backup():
 
 @app.post("/api/esp32/restore/check")
 def esp32_restore_check():
+    conn = db.get_esp32_connection_config()
+    if not conn["configured"]:
+        return jsonify({"error": "ESP32 connection not configured", "needs_setup": True}), 503
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "Failed to parse JSON"}), 400
     esp_payload = {k: v for k, v in payload.items() if k not in _DOCKER_BACKUP_KEYS}
-    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/restore/check"
+    url = f"http://{conn['ip']}:{conn['port']}/api/restore/check"
     try:
-        resp = requests.post(url, json=esp_payload, timeout=config.REQUEST_TIMEOUT)
+        resp = requests.post(url, json=esp_payload, auth=(conn["username"], conn["password"]), timeout=config.REQUEST_TIMEOUT)
         resp.encoding = "utf-8"
         if resp.status_code != 200:
             return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
@@ -552,13 +713,16 @@ def esp32_restore_check():
 
 @app.post("/api/esp32/restore")
 def esp32_restore():
+    conn = db.get_esp32_connection_config()
+    if not conn["configured"]:
+        return jsonify({"error": "ESP32 connection not configured", "needs_setup": True}), 503
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "Failed to parse JSON"}), 400
     esp_payload = {k: v for k, v in payload.items() if k not in _DOCKER_BACKUP_KEYS}
-    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/restore"
+    url = f"http://{conn['ip']}:{conn['port']}/api/restore"
     try:
-        resp = requests.post(url, json=esp_payload, timeout=config.REQUEST_TIMEOUT)
+        resp = requests.post(url, json=esp_payload, auth=(conn["username"], conn["password"]), timeout=config.REQUEST_TIMEOUT)
         resp.encoding = "utf-8"
         if resp.status_code != 200:
             return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
@@ -579,7 +743,10 @@ def esp32_ota_status():
 
 @app.post("/api/esp32/ota_cancel")
 def esp32_ota_cancel():
-    return _esp32_forward("/api/ota_cancel", "POST")
+    res = _esp32_forward("/api/ota_cancel", "POST")
+    if _resp_status_code(res) == 200:
+        _refresh_live_cache_async()
+    return res
 
 
 @app.post("/api/esp32/rollback")
@@ -644,14 +811,21 @@ def _stream_firmware_to_esp32(data: bytes, filename: str, params) -> Response:
         _ota_progress["sent"] = sent
         _ota_progress["percent"] = min(99, int((sent * 100) / total)) if total else 0
 
+    conn = db.get_esp32_connection_config()
+    if not conn["configured"]:
+        _ota_progress["active"] = False
+        _ota_progress["stage"] = "idle"
+        return jsonify({"error": "ESP32 connection not configured", "needs_setup": True}), 503
+
     stream = _ProgressBytesIO(payload, on_prog)
-    url = f"http://{config.ESP32_IP}:{config.ESP32_PORT}/update"
+    url = f"http://{conn['ip']}:{conn['port']}/update"
     try:
         resp = requests.post(
             url,
             params=params,
             data=stream,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            auth=(conn["username"], conn["password"]),
             timeout=120,
         )
         _ota_progress["sent"] = total_len
@@ -779,17 +953,20 @@ def esp32_ota_online_check():
 
     current_version = None
     current_date = None
-    try:
-        esp_resp = requests.get(
-            f"http://{config.ESP32_IP}:{config.ESP32_PORT}/api/ota_status",
-            timeout=config.REQUEST_TIMEOUT,
-        )
-        if esp_resp.ok:
-            esp_data = esp_resp.json()
-            current_version = esp_data.get("version")
-            current_date = esp_data.get("date")
-    except requests.exceptions.RequestException:
-        pass
+    conn = db.get_esp32_connection_config()
+    if conn["configured"]:
+        try:
+            esp_resp = requests.get(
+                f"http://{conn['ip']}:{conn['port']}/api/ota_status",
+                auth=(conn["username"], conn["password"]),
+                timeout=config.REQUEST_TIMEOUT,
+            )
+            if esp_resp.ok:
+                esp_data = esp_resp.json()
+                current_version = esp_data.get("version")
+                current_date = esp_data.get("date")
+        except requests.exceptions.RequestException:
+            pass
 
     remote_ver = meta.get("version")
     up_to_date = bool(
@@ -854,6 +1031,7 @@ def esp32_live_logs():
 def force_refresh():
     """Manually force a fresh poll of status and logs from ESP32."""
     try:
+        collector._poll_live_state()
         collector._poll_status()
         collector._poll_logs()
         return jsonify({"status": "ok"})
@@ -1219,8 +1397,11 @@ def get_health():
             "SELECT MIN(collected_at) FROM log_entries"
         ).fetchone()[0]
 
+    conn = db.get_esp32_connection_config()
     return jsonify({
-        "esp32_ip":              config.ESP32_IP,
+        "esp32_ip":              conn["ip"],
+        "esp32_port":            conn["port"],
+        "esp32_configured":      conn["configured"],
         "poll_status_interval":  config.POLL_STATUS_INTERVAL,
         "poll_logs_interval":    config.POLL_LOGS_INTERVAL,
         "retention_days":        config.RETENTION_DAYS,

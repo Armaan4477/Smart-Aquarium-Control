@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Display Control - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
     <style>
         .status-row {
@@ -307,7 +307,18 @@
             }
         }
 
-        document.addEventListener('DOMContentLoaded', loadDisplay);
+        document.addEventListener('DOMContentLoaded', () => {
+            loadDisplay();
+            startLocalLivePoll((d) => {
+                if (!d || d.esp32_reachable === false || d.display_on === undefined) return;
+                applyStatusUi({
+                    displayOn: !!d.display_on,
+                    overrideMode: d.display_override_mode ?? 0,
+                    sensorDisplayMode: d.display_sensor_mode ?? 0,
+                    brightness: d.display_brightness ?? 100
+                });
+            }, 5000);
+        });
     </script>
 </body>
 </html>

@@ -222,3 +222,54 @@ window.initDirtyTracker = function (cfg) {
         check: update
     };
 };
+
+window.startLocalResourcePoll = function (url, onData, intervalMs) {
+    const ms = Math.max(2000, intervalMs || 5000);
+    let timer = null;
+    let inFlight = false;
+
+    async function tick() {
+        if (document.hidden || inFlight) return;
+        inFlight = true;
+        try {
+            const d = await apiJson(url);
+            if (typeof onData === 'function') onData(d);
+        } catch (e) {
+        } finally {
+            inFlight = false;
+        }
+    }
+
+    function start() {
+        if (!timer && !document.hidden) timer = setInterval(tick, ms);
+    }
+
+    function stop() {
+        if (timer) {
+            clearInterval(timer);
+            timer = null;
+        }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            stop();
+        } else {
+            tick();
+            start();
+        }
+    });
+
+    window.addEventListener('pagehide', stop);
+    start();
+    return { tick, stop, start };
+};
+
+window.startLocalLivePoll = function (onUpdate, intervalMs) {
+    return window.startLocalResourcePoll('/api/live_status', (d) => {
+        if (d && d.timestamp && window.syncHeaderEspClock) {
+            window.syncHeaderEspClock(d.timestamp);
+        }
+        if (typeof onUpdate === 'function') onUpdate(d);
+    }, intervalMs);
+};

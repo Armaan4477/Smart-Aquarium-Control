@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NTP Time Settings - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
 </head>
 <body>
@@ -138,7 +138,15 @@
             }
         }
 
-        document.addEventListener('DOMContentLoaded', () => { loadTime(); loadNtp(); });
+        document.addEventListener('DOMContentLoaded', () => {
+            loadTime();
+            loadNtp();
+            startLocalLivePoll((d) => {
+                if (d && d.esp32_reachable !== false && d.timestamp) {
+                    document.getElementById('curTime').textContent = d.timestamp;
+                }
+            }, 5000);
+        });
     </script>
 </body>
 </html>

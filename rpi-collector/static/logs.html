@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>System Logs - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
 </head>
 <body>
@@ -49,6 +49,8 @@
     <div id="toast"></div>
     <script>
         let allLogs = [];
+        let logViewMode = 'live';
+        let _lastSeenTopLogKey = '';
 
         function renderLogs(rows) {
             const body = document.getElementById('logsBody');
@@ -68,9 +70,11 @@
         }
 
         async function loadLiveLogs() {
+            logViewMode = 'live';
             try {
                 const data = await apiJson('/api/esp32/logs');
                 allLogs = (data.logs || []).slice().reverse();
+                _lastSeenTopLogKey = allLogs[0] ? `${allLogs[0].id}:${allLogs[0].timestamp}:${allLogs[0].message}` : '';
                 filterRows();
                 showToast('Loaded live ESP32 logs', 'success');
             } catch (err) {
@@ -78,17 +82,44 @@
             }
         }
 
-        async function loadDbLogs() {
+        async function loadDbLogs(silent) {
+            if (!silent) logViewMode = 'db';
             try {
-                allLogs = await apiJson('/api/logs?limit=250');
-                filterRows();
-                showToast('Loaded archived SQLite logs', 'success');
+                const rows = await apiJson('/api/logs?limit=250');
+                const top = rows[0] ? `${rows[0].esp32_id}:${rows[0].esp32_time}:${rows[0].message}` : '';
+                if (!silent || top !== _lastSeenTopLogKey) {
+                    _lastSeenTopLogKey = top;
+                    allLogs = rows;
+                    filterRows();
+                }
+                if (!silent) showToast('Loaded archived SQLite logs', 'success');
             } catch (err) {
-                showToast('Failed to load archived logs: ' + err.message, 'error');
+                if (!silent) showToast('Failed to load archived logs: ' + err.message, 'error');
             }
         }
 
-        document.addEventListener('DOMContentLoaded', loadLiveLogs);
+        document.addEventListener('DOMContentLoaded', () => {
+            loadLiveLogs();
+            let _lastLogIdSeen = null;
+            startLocalLivePoll((d) => {
+                if (!d) return;
+                if (d.last_log_id !== undefined) {
+                    if (_lastLogIdSeen !== null && d.last_log_id !== _lastLogIdSeen) {
+                        loadDbLogs(true);
+                    }
+                    _lastLogIdSeen = d.last_log_id;
+                }
+            }, 5000);
+            startLocalResourcePoll('/api/logs?limit=250', (rows) => {
+                if (!Array.isArray(rows)) return;
+                const top = rows[0] ? `${rows[0].esp32_id}:${rows[0].esp32_time}:${rows[0].message}` : '';
+                if (logViewMode === 'db' || (top && top !== _lastSeenTopLogKey && _lastSeenTopLogKey !== '')) {
+                    _lastSeenTopLogKey = top;
+                    allLogs = rows;
+                    filterRows();
+                }
+            }, 5000);
+        });
     </script>
 </body>
 </html>

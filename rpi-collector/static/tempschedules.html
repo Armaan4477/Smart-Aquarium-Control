@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Temporary Schedules - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
 </head>
 <body>
@@ -65,31 +65,39 @@
     <div id="toast"></div>
     <script>
         const relayNames = { 1: 'WaveMaker', 2: 'Light', 3: 'Air Pump' };
+        let _lastTempJson = '';
+
+        function renderTempSchedules(list) {
+            const json = JSON.stringify(list);
+            if (json === _lastTempJson) return;
+            _lastTempJson = json;
+            const table = document.getElementById('tempTable');
+            table.innerHTML = `<tr>
+                <th>Relay</th>
+                <th>On Time</th>
+                <th>Off Time</th>
+                <th>Action</th>
+            </tr>`;
+            list.forEach(s => {
+                const row = table.insertRow();
+                const onStr = s.hasOnTime ? String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0') : 'Not Set';
+                const offStr = s.hasOffTime ? String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0') : 'Not Set';
+                row.insertCell(0).textContent = relayNames[s.relay] || s.relay;
+                row.insertCell(1).textContent = onStr;
+                row.insertCell(2).textContent = offStr;
+                const act = row.insertCell(3);
+                const dBtn = document.createElement('button');
+                dBtn.className = 'action-button delete';
+                dBtn.textContent = 'Delete';
+                dBtn.onclick = () => deleteTemp(s.id);
+                act.appendChild(dBtn);
+            });
+        }
 
         async function loadTempSchedules() {
             try {
                 const list = await apiJson('/api/esp32/temp-schedules');
-                const table = document.getElementById('tempTable');
-                table.innerHTML = `<tr>
-                    <th>Relay</th>
-                    <th>On Time</th>
-                    <th>Off Time</th>
-                    <th>Action</th>
-                </tr>`;
-                list.forEach(s => {
-                    const row = table.insertRow();
-                    const onStr = s.hasOnTime ? String(s.onHour).padStart(2, '0') + ':' + String(s.onMinute).padStart(2, '0') : 'Not Set';
-                    const offStr = s.hasOffTime ? String(s.offHour).padStart(2, '0') + ':' + String(s.offMinute).padStart(2, '0') : 'Not Set';
-                    row.insertCell(0).textContent = relayNames[s.relay] || s.relay;
-                    row.insertCell(1).textContent = onStr;
-                    row.insertCell(2).textContent = offStr;
-                    const act = row.insertCell(3);
-                    const dBtn = document.createElement('button');
-                    dBtn.className = 'action-button delete';
-                    dBtn.textContent = 'Delete';
-                    dBtn.onclick = () => deleteTemp(s.id);
-                    act.appendChild(dBtn);
-                });
+                renderTempSchedules(Array.isArray(list) ? list : []);
             } catch (err) {
                 showToast('Failed to load: ' + err.message, 'error');
             }
@@ -127,7 +135,13 @@
             }
         }
 
-        document.addEventListener('DOMContentLoaded', loadTempSchedules);
+        document.addEventListener('DOMContentLoaded', () => {
+            loadTempSchedules();
+            startLocalLivePoll(() => {}, 5000);
+            startLocalResourcePoll('/api/temp_schedules/cached', (list) => {
+                if (Array.isArray(list)) renderTempSchedules(list);
+            }, 5000);
+        });
     </script>
 </body>
 </html>

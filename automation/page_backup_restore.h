@@ -316,7 +316,7 @@ const char page_backup_restore[] PROGMEM = R"html(
 
         <div class="card">
             <h3>Backup Configuration</h3>
-            <p style="margin-bottom: 15px;">Download a complete backup of all schedules, sensor calibrations, and system settings to a JSON file.</p>
+            <p style="margin-bottom: 15px;">Download a complete backup of all main schedules, Wavemaker intervals, Feeding Control settings, sensor calibrations, display, and system settings to a JSON file.</p>
             <button class="btn-block" onclick="downloadBackup()">Download Backup</button>
         </div>
         
@@ -332,7 +332,7 @@ const char page_backup_restore[] PROGMEM = R"html(
     
     <div id="versionModal" class="modal">
         <div class="modal-content">
-            <h3 style="color: var(--warning-color); border-bottom: none; margin-bottom: 10px;">Version Mismatch Warning</h3>
+            <h3 id="modalTitle" style="color: var(--warning-color); border-bottom: none; margin-bottom: 10px;">Version Mismatch Warning</h3>
             <p id="modalMessage" style="margin-bottom: 15px;"></p>
             <div id="modalDetails" style="text-align: left; background: var(--background-color); padding: 15px; border-radius: var(--border-radius); margin-bottom: 20px; font-size: 0.9em; max-height: 200px; overflow-y: auto;"></div>
             <div style="display: flex; gap: 10px;">
@@ -412,6 +412,26 @@ const char page_backup_restore[] PROGMEM = R"html(
             document.getElementById('fileInput').value = '';
         }
         
+        const FIELD_LABELS = {
+            schedules: 'Main Schedules',
+            sensorCalibration: 'Sensor Control',
+            displaySchedule: 'Display Control',
+            emailConfig: 'Email Settings',
+            dockerConfig: 'Docker Settings',
+            authConfig: 'Device Access Management',
+            wifiConfig: 'Wi-Fi Settings',
+            themeConfig: 'Theme Settings',
+            ntpConfig: 'Time & NTP Settings',
+            autoRebootConfig: 'Scheduled Auto-Reboot',
+            wavemakerConfig: 'Wavemaker Settings',
+            feedingConfig: 'Feeding Control',
+            allowedIPs: 'IP Allowlist'
+        };
+
+        function formatFieldLabel(key) {
+            return FIELD_LABELS[key] ? `${key} (${FIELD_LABELS[key]})` : key;
+        }
+
         function stripDockerBackupFields(rawContent) {
             const parsed = JSON.parse(rawContent);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -450,23 +470,30 @@ const char page_backup_restore[] PROGMEM = R"html(
                 })
                 .then(res => res.ok ? res.json() : res.json().then(data => { throw new Error(data.error || 'Unknown error'); }))
                 .then(data => {
-                    if (data.versionMismatch) {
+                    const hasIgnored = data.ignoredFields && data.ignoredFields.length > 0;
+                    const hasMissing = data.missingFields && data.missingFields.length > 0;
+                    if (data.versionMismatch || hasIgnored || hasMissing) {
                         pendingRestoreContent = cleanContent;
-                        const msg = `You are trying to restore a backup from version <strong>${data.backupVersion}</strong> onto firmware version <strong>${data.currentVersion}</strong>.`;
+                        document.getElementById('modalTitle').textContent = data.versionMismatch
+                            ? 'Version Mismatch Warning'
+                            : 'Backup Compatibility Notice';
+                        const msg = data.versionMismatch
+                            ? `You are trying to restore a backup from version <strong>${data.backupVersion}</strong> onto firmware version <strong>${data.currentVersion}</strong>.`
+                            : `Backup matches firmware version <strong>${data.currentVersion}</strong>, with section differences noted below:`;
                         document.getElementById('modalMessage').innerHTML = msg;
                         
                         let detailsHtml = '';
                         if (hadDockerFields || data.dockerFieldsIgnored) {
                             detailsHtml += '<p style="margin-bottom: 10px;"><strong>Note:</strong> Docker-only sections in this complete backup will be skipped by the ESP32.</p>';
                         }
-                        if (data.ignoredFields && data.ignoredFields.length > 0) {
+                        if (hasIgnored) {
                             detailsHtml += '<strong>The following fields from the backup are unknown and will be ignored:</strong><ul style="margin-bottom: 10px; padding-left: 20px;">';
-                            data.ignoredFields.forEach(f => detailsHtml += `<li>${f}</li>`);
+                            data.ignoredFields.forEach(f => detailsHtml += `<li>${formatFieldLabel(f)}</li>`);
                             detailsHtml += '</ul>';
                         }
-                        if (data.missingFields && data.missingFields.length > 0) {
+                        if (hasMissing) {
                             detailsHtml += '<strong>The following fields are missing from the backup and will retain their current values:</strong><ul style="margin-bottom: 10px; padding-left: 20px;">';
-                            data.missingFields.forEach(f => detailsHtml += `<li>${f}</li>`);
+                            data.missingFields.forEach(f => detailsHtml += `<li>${formatFieldLabel(f)}</li>`);
                             detailsHtml += '</ul>';
                         }
                         document.getElementById('modalDetails').innerHTML = detailsHtml;

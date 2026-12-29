@@ -684,6 +684,7 @@ const char mainPage[] PROGMEM = R"html(
         const maxReconnectInterval = 30000;
         let feedingModeActive = false;
         let feedingModeTimeRemaining = 0;
+        let feedingDurationMinutes = 5;
 
         setInterval(() => {
             if (feedingModeActive && feedingModeTimeRemaining > 0) {
@@ -700,7 +701,7 @@ const char mainPage[] PROGMEM = R"html(
                 btn.textContent = 'Feeding Mode (' + Math.floor(feedingModeTimeRemaining / 60) + 'm ' + (feedingModeTimeRemaining % 60) + 's)';
             } else {
                 btn.className = 'button special-button';
-                btn.textContent = 'Feeding Mode (5m)';
+                btn.textContent = 'Feeding Mode (' + feedingDurationMinutes + 'm)';
             }
             updateButtonStyle(1);
             updateButtonStyle(3);
@@ -743,11 +744,16 @@ const char mainPage[] PROGMEM = R"html(
                         relayStates[2] = data.relay2;
                         updateButtonStyle(2);
                     }
+                    if (data.feedingDurationMinutes !== undefined) {
+                        feedingDurationMinutes = data.feedingDurationMinutes;
+                    }
                     if (data.feedingModeActive !== undefined) {
                         feedingModeActive = data.feedingModeActive;
                         if (data.feedingModeTimeRemaining !== undefined) {
                             feedingModeTimeRemaining = data.feedingModeTimeRemaining;
                         }
+                        updateFeedingModeUI();
+                    } else if (data.feedingDurationMinutes !== undefined) {
                         updateFeedingModeUI();
                     }
                     if (data.relay3 !== undefined) {
@@ -894,11 +900,16 @@ const char mainPage[] PROGMEM = R"html(
                         overrideStates[3] = data.override1; // relay3 shares override1
                     }
                     if (data.override2 !== undefined) overrideStates[2] = data.override2;
+                    if (data.feedingDurationMinutes !== undefined) {
+                        feedingDurationMinutes = data.feedingDurationMinutes;
+                    }
                     if (data.feedingModeActive !== undefined) {
                         feedingModeActive = data.feedingModeActive;
                         if (data.feedingModeTimeRemaining !== undefined) {
                             feedingModeTimeRemaining = data.feedingModeTimeRemaining;
                         }
+                        updateFeedingModeUI();
+                    } else if (data.feedingDurationMinutes !== undefined) {
                         updateFeedingModeUI();
                     }
                     for(let relay in relayStates) {

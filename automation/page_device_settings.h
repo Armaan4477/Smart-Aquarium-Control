@@ -343,7 +343,7 @@ const char deviceSettingsPage[] PROGMEM = R"html(
             <div class="navigation-buttons">
                 <button class="nav-button" onclick="showTempControl()">Sensor Control</button>
                 <button class="nav-button" onclick="showDisplayCtrl()">Display Control</button>
-                <button class="nav-button nav-full" onclick="showWavemakerCtrl()">Wavemaker Control</button>
+                <button class="nav-button nav-full" onclick="showFeedingCtrl()">Feeding Control</button>
             </div>
 
             <h4 class="section-subtitle" style="margin-top: 20px;">Security & Services</h4>
@@ -491,8 +491,8 @@ const char deviceSettingsPage[] PROGMEM = R"html(
         function showDisplayCtrl() {
             window.location.href = '/displayctrl';
         }
-        function showWavemakerCtrl() {
-            window.location.href = '/wavemaker';
+        function showFeedingCtrl() {
+            window.location.href = '/feedingctrl';
         }
         function showEmailConfig() {
             window.location.href = '/emailConfig';

@@ -27,7 +27,7 @@
         <div class="card">
             <h3>Download Complete Backup</h3>
             <div class="info-note">
-                Downloads <strong>aquarium_complete_backup.json</strong> containing all ESP32 settings (main &amp; wavemaker schedules, display, sensor control, Wi-Fi/NTP/auto-reboot/email/access) plus Docker settings (WebUI auth, IP allowlist &amp; collector SMTP configuration).
+                Downloads <strong>aquarium_complete_backup.json</strong> containing all ESP32 settings (main &amp; wavemaker schedules, feeding control, display, sensor control, Wi-Fi/NTP/auto-reboot/email/access) plus Docker settings (WebUI auth, IP allowlist &amp; collector SMTP configuration).
             </div>
             <button class="button" style="width:100%;" onclick="downloadBackup()">Download Complete Backup (.json)</button>
         </div>
@@ -68,6 +68,29 @@
             return JSON.parse(await file.text());
         }
 
+        const FIELD_LABELS = {
+            schedules: 'Main Schedules',
+            sensorCalibration: 'Sensor Control',
+            displaySchedule: 'Display Control',
+            emailConfig: 'Email Settings',
+            dockerConfig: 'Docker Settings',
+            authConfig: 'Device Access Management',
+            wifiConfig: 'Wi-Fi Settings',
+            themeConfig: 'Theme Settings',
+            ntpConfig: 'Time & NTP Settings',
+            autoRebootConfig: 'Scheduled Auto-Reboot',
+            wavemakerConfig: 'Wavemaker Settings',
+            feedingConfig: 'Feeding Control',
+            allowedIPs: 'IP Allowlist',
+            dockerAuthConfig: 'Docker Auth',
+            dockerAllowedIPs: 'Docker IP Allowlist',
+            dockerEmailConfig: 'Docker Email Settings'
+        };
+
+        function formatFieldList(fields) {
+            return fields.map(k => FIELD_LABELS[k] ? `${k} (${FIELD_LABELS[k]})` : k).join(', ');
+        }
+
         function renderCheckDetails(res) {
             const el = document.getElementById('restoreDetails');
             el.innerHTML = '';
@@ -100,7 +123,7 @@
             if (Array.isArray(res.missingFields) && res.missingFields.length > 0) {
                 const m = document.createElement('div');
                 m.style.marginTop = '8px';
-                m.textContent = 'Missing ESP32 sections (will keep current values): ' + res.missingFields.join(', ');
+                m.textContent = 'Missing ESP32 sections (will keep current values): ' + formatFieldList(res.missingFields);
                 el.appendChild(m);
             }
             if (Array.isArray(res.dockerResetFields) && res.dockerResetFields.length > 0) {
@@ -108,13 +131,13 @@
                 dr.style.marginTop = '8px';
                 dr.style.color = 'var(--warning-color)';
                 dr.style.fontWeight = '600';
-                dr.textContent = 'Docker sections not in backup (will be reset to blank/default): ' + res.dockerResetFields.join(', ');
+                dr.textContent = 'Docker sections not in backup (will be reset to blank/default): ' + formatFieldList(res.dockerResetFields);
                 el.appendChild(dr);
             }
             if (Array.isArray(res.ignoredFields) && res.ignoredFields.length > 0) {
                 const ig = document.createElement('div');
                 ig.style.marginTop = '6px';
-                ig.textContent = 'Unknown sections (will be ignored): ' + res.ignoredFields.join(', ');
+                ig.textContent = 'Unknown sections (will be ignored): ' + formatFieldList(res.ignoredFields);
                 el.appendChild(ig);
             }
             el.classList.remove('hidden');
@@ -153,13 +176,13 @@
                     parts.push(`Version mismatch: Backup ${check.backupVersion || 'Unknown'} vs Firmware ${check.currentVersion || '--'}.`);
                 }
                 if (check.missingFields && check.missingFields.length) {
-                    parts.push(`Missing ESP32 sections (keeps current): ${check.missingFields.join(', ')}.`);
+                    parts.push(`Missing ESP32 sections (keeps current): ${formatFieldList(check.missingFields)}.`);
                 }
                 if (check.dockerResetFields && check.dockerResetFields.length) {
-                    parts.push(`Docker reset to blank/default: ${check.dockerResetFields.join(', ')}.`);
+                    parts.push(`Docker reset to blank/default: ${formatFieldList(check.dockerResetFields)}.`);
                 }
                 if (check.ignoredFields && check.ignoredFields.length) {
-                    parts.push(`Ignored: ${check.ignoredFields.join(', ')}.`);
+                    parts.push(`Ignored: ${formatFieldList(check.ignoredFields)}.`);
                 }
                 parts.push('The ESP32 will reboot after restore.');
                 if (!confirm(parts.join('\n\n'))) return;

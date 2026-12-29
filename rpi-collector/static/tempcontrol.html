@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Temp Control &amp; Calibration - Aquarium Control</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
-    <script src="/static/theme.js?v=20.10.8"></script>
+    <script src="/static/theme.js?v=21.3.1"></script>
     <link rel="stylesheet" href="/static/style.css?v=20.10.9">
 </head>
 <body>
@@ -128,27 +128,30 @@
             }
         }
 
+        function renderReadings(intEn, extEn, intRaw, intCal, extRaw, extCal) {
+            document.getElementById('waterRaw').textContent = !intEn
+                ? 'Disabled'
+                : (Number(intRaw ?? 0).toFixed(2) + ' / ' + Number(intCal ?? 0).toFixed(2) + '°C');
+            document.getElementById('extRaw').textContent = !extEn
+                ? 'Disabled'
+                : (Number(extRaw ?? 0).toFixed(2) + ' / ' + Number(extCal ?? 0).toFixed(2) + '°C');
+        }
+
         async function loadRaw() {
             try {
                 const d = await apiJson('/api/esp32/temperature/raw');
                 const intEn = d.internalEnabled !== undefined ? !!d.internalEnabled : savedState.internalEnabled;
                 const extEn = d.externalEnabled !== undefined ? !!d.externalEnabled : savedState.externalEnabled;
-
-                if (!intEn) {
-                    document.getElementById('waterRaw').textContent = 'Disabled';
-                } else {
-                    const raw = Number(d.internalRaw ?? 0);
-                    const cal = raw + savedState.internalOffset;
-                    document.getElementById('waterRaw').textContent = raw.toFixed(2) + ' / ' + cal.toFixed(2) + '°C';
-                }
-
-                if (!extEn) {
-                    document.getElementById('extRaw').textContent = 'Disabled';
-                } else {
-                    const raw = Number(d.externalRaw ?? 0);
-                    const cal = raw + savedState.externalOffset;
-                    document.getElementById('extRaw').textContent = raw.toFixed(2) + ' / ' + cal.toFixed(2) + '°C';
-                }
+                const intRaw = Number(d.internalRaw ?? 0);
+                const extRaw = Number(d.externalRaw ?? 0);
+                renderReadings(
+                    intEn,
+                    extEn,
+                    intRaw,
+                    intRaw + savedState.internalOffset,
+                    extRaw,
+                    extRaw + savedState.externalOffset
+                );
             } catch (err) {
                 showToast('Failed to load raw temps: ' + err.message, 'error');
             }
@@ -208,6 +211,16 @@
         document.addEventListener('DOMContentLoaded', async () => {
             await loadSettings();
             await loadRaw();
+            startLocalLivePoll((d) => {
+                if (!d || d.esp32_reachable === false || d.internal_raw === undefined) return;
+                const intEn = d.internal_enabled !== undefined ? !!d.internal_enabled : savedState.internalEnabled;
+                const extEn = d.external_enabled !== undefined ? !!d.external_enabled : savedState.externalEnabled;
+                document.getElementById('intEnabled').checked = intEn;
+                document.getElementById('extEnabled').checked = extEn;
+                savedState.internalEnabled = intEn;
+                savedState.externalEnabled = extEn;
+                renderReadings(intEn, extEn, d.internal_raw, d.internal_c, d.external_raw, d.external_c);
+            }, 5000);
         });
     </script>
 </body>
