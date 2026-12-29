@@ -425,7 +425,8 @@ const char page_backup_restore[] PROGMEM = R"html(
             autoRebootConfig: 'Scheduled Auto-Reboot',
             wavemakerConfig: 'Wavemaker Settings',
             feedingConfig: 'Feeding Control',
-            allowedIPs: 'IP Allowlist'
+            allowedIPs: 'IP Allowlist',
+            dockerEsp32Connection: 'Docker ESP32 Connection'
         };
 
         function formatFieldLabel(key) {
@@ -437,7 +438,7 @@ const char page_backup_restore[] PROGMEM = R"html(
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
                 throw new Error('Backup JSON must be an object');
             }
-            const dockerKeys = ['backupType', 'dockerAuthConfig', 'dockerAllowedIPs', 'dockerEmailConfig'];
+            const dockerKeys = ['backupType', 'dockerAuthConfig', 'dockerAllowedIPs', 'dockerEmailConfig', 'dockerEsp32Connection'];
             let hadDockerFields = false;
             dockerKeys.forEach(k => {
                 if (Object.prototype.hasOwnProperty.call(parsed, k)) {

@@ -27,7 +27,7 @@
         <div class="card">
             <h3>Download Complete Backup</h3>
             <div class="info-note">
-                Downloads <strong>aquarium_complete_backup.json</strong> containing all ESP32 settings (main &amp; wavemaker schedules, feeding control, display, sensor control, Wi-Fi/NTP/auto-reboot/email/access) plus Docker settings (WebUI auth, IP allowlist &amp; collector SMTP configuration).
+                Downloads <strong>aquarium_complete_backup.json</strong> containing all ESP32 settings (main &amp; wavemaker schedules, feeding control, display, sensor control, Wi-Fi/NTP/auto-reboot/email/access) plus Docker settings (WebUI auth, IP allowlist, ESP32 connection &amp; collector SMTP configuration).
             </div>
             <button class="button" style="width:100%;" onclick="downloadBackup()">Download Complete Backup (.json)</button>
         </div>
@@ -84,7 +84,8 @@
             allowedIPs: 'IP Allowlist',
             dockerAuthConfig: 'Docker Auth',
             dockerAllowedIPs: 'Docker IP Allowlist',
-            dockerEmailConfig: 'Docker Email Settings'
+            dockerEmailConfig: 'Docker Email Settings',
+            dockerEsp32Connection: 'Docker ESP32 Connection'
         };
 
         function formatFieldList(fields) {

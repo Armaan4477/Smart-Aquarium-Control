@@ -575,14 +575,16 @@ def esp32_wifi_status():
     return _esp32_forward("/api/wifi/status", "GET")
 
 
-_DOCKER_BACKUP_KEYS = ("backupType", "dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
-_DOCKER_SECTION_KEYS = ("dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
+_DOCKER_BACKUP_KEYS = ("backupType", "dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig", "dockerEsp32Connection")
+_DOCKER_SECTION_KEYS = ("dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig", "dockerEsp32Connection")
+_DOCKER_RESET_CHECK_KEYS = ("dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig")
 
 
 def _export_docker_backup_fields() -> dict:
     """Collect Docker-side persistent settings stored in SQLite for complete backups."""
     prefs = mailer.get_email_preferences()
     smtp = mailer.get_smtp_config()
+    esp_conn = db.get_esp32_connection_config()
     return {
         "backupType": "complete",
         "dockerAuthConfig": {
@@ -603,6 +605,12 @@ def _export_docker_backup_fields() -> dict:
             "smtp_password": smtp["smtp_password"],
             "smtp_recipient": smtp["smtp_recipient"],
             "smtp_subject": smtp["smtp_subject"],
+        },
+        "dockerEsp32Connection": {
+            "ip": esp_conn["ip"],
+            "port": esp_conn["port"],
+            "username": esp_conn["username"],
+            "password": esp_conn["password"],
         },
     }
 
@@ -666,6 +674,20 @@ def _restore_docker_backup_fields(payload: dict) -> None:
         )
         db.set_state("smtp_password", "")
 
+    # 4. Docker ESP32 Connection Settings (preserve current link when omitted)
+    if "dockerEsp32Connection" in payload and isinstance(payload["dockerEsp32Connection"], dict):
+        ccfg = payload["dockerEsp32Connection"]
+        cip = str(ccfg.get("ip", "")).strip()
+        cuser = str(ccfg.get("username", "")).strip()
+        cpass = ccfg.get("password")
+        cport = ccfg.get("port", 82)
+        if cip and cuser and cpass:
+            try:
+                db.set_esp32_connection_config(ip=cip, username=cuser, password=str(cpass), port=cport)
+                collector.reset_connection_caches()
+            except ValueError as e:
+                log.warning("Skipping invalid dockerEsp32Connection in backup: %s", e)
+
 
 @app.get("/api/esp32/backup")
 def esp32_backup():
@@ -702,7 +724,7 @@ def esp32_restore_check():
         if resp.status_code != 200:
             return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
         result = resp.json()
-        docker_reset_fields = [dk for dk in _DOCKER_SECTION_KEYS if dk not in payload]
+        docker_reset_fields = [dk for dk in _DOCKER_RESET_CHECK_KEYS if dk not in payload]
         result["isCompleteBackup"] = any(dk in payload for dk in _DOCKER_SECTION_KEYS)
         result["dockerResetFields"] = docker_reset_fields
         return jsonify(result)

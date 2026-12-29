@@ -2921,7 +2921,7 @@ esp_err_t handleRestoreCheck(httpd_req_t* req) {
   int expectedCount = sizeof(expected) / sizeof(expected[0]);
 
   const char* dockerOnlyKeys[] = {
-    "backupType", "dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig"
+    "backupType", "dockerAuthConfig", "dockerAllowedIPs", "dockerEmailConfig", "dockerEsp32Connection"
   };
   int dockerOnlyCount = sizeof(dockerOnlyKeys) / sizeof(dockerOnlyKeys[0]);
   bool hasDockerFields = false;
